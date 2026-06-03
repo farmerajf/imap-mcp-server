@@ -1,9 +1,33 @@
 /**
+ * Strip leading/trailing angle brackets from an RFC 822 Message-ID.
+ */
+export function stripMessageIdBrackets(messageId: string): string {
+  return messageId.replace(/^<|>$/g, "");
+}
+
+/**
  * Build a message:// deep link from an RFC 822 Message-ID.
+ * Handles IDs with or without surrounding angle brackets.
  */
 export function buildMailDeepLink(messageId: string): string {
-  const id = messageId.startsWith("<") ? messageId : `<${messageId}>`;
-  return `message://${encodeURIComponent(id)}`;
+  const bare = stripMessageIdBrackets(messageId);
+  return `message://${encodeURIComponent(`<${bare}>`)}`;
+}
+
+/**
+ * Test whether subject+sender match all words in a query string (AND logic).
+ */
+export function matchesQuery(
+  subject: string,
+  sender: string,
+  query: string,
+): boolean {
+  const combined = `${subject} ${sender}`.toLowerCase();
+  const words = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((w) => w.length > 0);
+  return words.every((w) => combined.includes(w));
 }
 
 /**

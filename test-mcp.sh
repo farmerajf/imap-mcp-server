@@ -1,0 +1,4 @@
+#!/bin/bash
+SESSION=$(curl -s -D - -X POST "https://mac-server.tail15916.ts.net/apple-mail-mcp/ca8757f1a4bf7375dfc4c111798611a334c536bf9c3127e85746f89dcdd5cbeb/mcp" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' 2>&1 | grep -i 'mcp-session-id' | awk '{print $2}' | tr -d '\r')
+echo "Session: $SESSION"
+curl -s -X POST "https://mac-server.tail15916.ts.net/apple-mail-mcp/ca8757f1a4bf7375dfc4c111798611a334c536bf9c3127e85746f89dcdd5cbeb/mcp" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -H "mcp-session-id: $SESSION" -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_accounts","arguments":{}}}'

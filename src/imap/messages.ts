@@ -1,0 +1,408 @@
+import { simpleParser, type AddressObject } from "mailparser";
+import type { Config } from "../config.js";
+import { findAccount } from "../config.js";
+import type { JXAResult, MessageSummary, MessageDetail, Attachment } from "../types.js";
+import { buildMailDeepLink, stripMessageIdBrackets } from "../utils.js";
+import {
+  withClient,
+  withMailbox,
+  encodeMessageRef,
+  decodeMessageRef,
+} from "./client.js";
+
+function hasAttachmentParts(bodyStructure: unknown): boolean {
+  if (!bodyStructure || typeof bodyStructure !== "object") return false;
+  const bs = bodyStructure as Record<string, unknown>;
+  if (bs.disposition && typeof bs.disposition === "object") {
+    const disp = bs.disposition as Record<string, string>;
+    if (disp.value?.toLowerCase() === "attachment") return true;
+  }
+  if (Array.isArray(bs.childNodes)) {
+    return bs.childNodes.some((child) => hasAttachmentParts(child));
+  }
+  return false;
+}
+
+function addressList(obj: AddressObject | AddressObject[] | undefined): string[] {
+  if (!obj) return [];
+  const items = Array.isArray(obj) ? obj : [obj];
+  return items.flatMap((ao) => ao.value.map((e) => e.address).filter(Boolean) as string[]);
+}
+
+function formatSummary(
+  msg: Record<string, unknown>,
+  mailbox: string,
+  accountName: string,
+): MessageSummary {
+  const envelope = (msg.envelope as Record<string, unknown>) ?? {};
+  const flags = (msg.flags as Set<string>) ?? new Set();
+  const uid = msg.uid as number;
+
+  const from = (envelope.from as Array<Record<string, string>> | undefined)?.[0];
+  const sender = from
+    ? `${from.name ? `${from.name} ` : ""}<${from.address}>`.trim()
+    : "";
+
+  const rawMessageId = (envelope.messageId as string | undefined) ?? "";
+  const bareMessageId = stripMessageIdBrackets(rawMessageId);
+
+  const dateSent = envelope.date
+    ? new Date(envelope.date as string | Date).toISOString()
+    : new Date((msg.internalDate as string | Date | undefined) ?? Date.now()).toISOString();
+  const dateReceived = msg.internalDate
+    ? new Date(msg.internalDate as string | Date).toISOString()
+    : dateSent;
+
+  return {
+    id: encodeMessageRef(accountName, mailbox, uid),
+    messageId: rawMessageId,
+    deepLink: bareMessageId ? buildMailDeepLink(bareMessageId) : "",
+    subject: (envelope.subject as string | undefined) ?? "",
+    sender,
+    dateSent,
+    dateReceived,
+    isRead: flags.has("\\Seen"),
+    isFlagged: flags.has("\\Flagged"),
+    hasAttachments: hasAttachmentParts(msg.bodyStructure),
+    previewText: "",
+    mailbox,
+    account: accountName,
+  };
+}
+
+export async function listMessages(
+  params: {
+    mailbox: string;
+    account?: string;
+    limit?: number;
+    offset?: number;
+    unreadOnly?: boolean;
+  },
+  config: Config,
+): Promise<JXAResult<{ messages: MessageSummary[]; total: number; hasMore: boolean }>> {
+  try {
+    const account = findAccount(config, params.account);
+    const limit = Math.min(params.limit ?? 25, 100);
+    const offset = params.offset ?? 0;
+
+    return withMailbox(account, params.mailbox, async (client) => {
+      const criteria = params.unreadOnly ? { seen: false } : { all: true };
+      const rawUids = await client.search(criteria, { uid: true });
+      const allUids: number[] = rawUids || [];
+
+      // Highest UIDs are newest — sort descending
+      allUids.sort((a, b) => b - a);
+      const total = allUids.length;
+      const pageUids = allUids.slice(offset, offset + limit);
+
+      if (pageUids.length === 0) {
+        return { success: true, data: { messages: [], total, hasMore: false } };
+      }
+
+      const messages: MessageSummary[] = [];
+      for await (const msg of client.fetch(
+        pageUids as unknown as string,
+        { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true },
+        { uid: true },
+      )) {
+        messages.push(formatSummary(msg as unknown as Record<string, unknown>, params.mailbox, account.name));
+      }
+
+      // Re-sort to UID descending order (fetch order is not guaranteed)
+      messages.sort((a, b) => {
+        const ra = decodeMessageRef(a.id);
+        const rb = decodeMessageRef(b.id);
+        return (rb?.uid ?? 0) - (ra?.uid ?? 0);
+      });
+
+      return { success: true, data: { messages, total, hasMore: offset + limit < total } };
+    });
+  } catch (e: unknown) {
+    return { success: false, error: String(e) };
+  }
+}
+
+export async function getMessage(
+  params: { messageId: string },
+  config: Config,
+): Promise<JXAResult<MessageDetail>> {
+  try {
+    const ref = decodeMessageRef(params.messageId);
+    if (!ref) return { success: false, error: `Invalid message ID: ${params.messageId}` };
+
+    const account = findAccount(config, ref.account);
+
+    return withMailbox(account, ref.mailbox, async (client) => {
+      let msgData: Record<string, unknown> | null = null;
+      let sourceBuffer: Buffer | null = null;
+
+      for await (const msg of client.fetch(
+        String(ref.uid),
+        { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, source: true },
+        { uid: true },
+      )) {
+        msgData = msg as unknown as Record<string, unknown>;
+        sourceBuffer = msg.source as Buffer | null;
+      }
+
+      if (!msgData) return { success: false, error: "Message not found" };
+
+      const summary = formatSummary(msgData, ref.mailbox, account.name);
+
+      let body = "";
+      let htmlBody: string | undefined;
+      const attachments: Attachment[] = [];
+      const recipients = { to: [] as string[], cc: [] as string[], bcc: [] as string[] };
+
+      if (sourceBuffer) {
+        const parsed = await simpleParser(sourceBuffer);
+        body = parsed.text ?? "";
+        htmlBody = parsed.html || undefined;
+
+        recipients.to = addressList(parsed.to);
+        recipients.cc = addressList(parsed.cc);
+        recipients.bcc = addressList(parsed.bcc);
+
+        for (const att of parsed.attachments ?? []) {
+          if (att.contentDisposition === "attachment" || att.filename) {
+            attachments.push({
+              name: att.filename ?? "attachment",
+              size: att.size ?? 0,
+              mimeType: att.contentType ?? "application/octet-stream",
+            });
+          }
+        }
+      }
+
+      const detail: MessageDetail = {
+        ...summary,
+        body,
+        htmlBody,
+        previewText: body.slice(0, 200),
+        hasAttachments: attachments.length > 0 || summary.hasAttachments,
+        recipients,
+        attachments,
+      };
+
+      return { success: true, data: detail };
+    });
+  } catch (e: unknown) {
+    return { success: false, error: String(e) };
+  }
+}
+
+export async function searchMessages(
+  params: {
+    query?: string;
+    account?: string;
+    mailbox?: string;
+    from?: string;
+    to?: string;
+    subject?: string;
+    bodyQuery?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    isUnread?: boolean;
+    isFlagged?: boolean;
+    fromMe?: boolean;
+    limit?: number;
+  },
+  config: Config,
+): Promise<JXAResult<{ messages: MessageSummary[]; total: number; hasMore: boolean }>> {
+  try {
+    const limit = Math.min(params.limit ?? 25, 100);
+
+    const ownAddresses = params.fromMe
+      ? config.accounts.map((a) => a.user.toLowerCase())
+      : [];
+
+    const accounts = params.account
+      ? [findAccount(config, params.account)]
+      : config.accounts;
+
+    const allMessages: MessageSummary[] = [];
+
+    for (const account of accounts) {
+      if (allMessages.length >= limit) break;
+
+      await withClient(account, async (client) => {
+        const mbList = params.mailbox
+          ? [{ path: params.mailbox }]
+          : (await client.list()).filter((mb) => !mb.flags.has("\\Noselect"));
+
+        for (const mb of mbList) {
+          if (allMessages.length >= limit) break;
+
+          try {
+            await withMailbox(account, mb.path, async (client) => {
+              // Build base IMAP criteria (all ANDed)
+              const baseCriteria: Record<string, unknown> = {};
+              if (params.from) baseCriteria.from = params.from;
+              if (params.to) baseCriteria.to = params.to;
+              if (params.subject) baseCriteria.subject = params.subject;
+              if (params.bodyQuery) baseCriteria.body = params.bodyQuery;
+              if (params.isUnread !== undefined) baseCriteria.seen = !params.isUnread;
+              if (params.isFlagged !== undefined) baseCriteria.flagged = params.isFlagged;
+              if (params.dateFrom) baseCriteria.since = new Date(params.dateFrom);
+              if (params.dateTo) baseCriteria.before = new Date(params.dateTo);
+
+              const rawBase = await client.search(
+                Object.keys(baseCriteria).length ? baseCriteria : { all: true },
+                { uid: true },
+              );
+              let uids: number[] = rawBase || [];
+
+              // Multi-word query: intersect per-word TEXT searches (server-side AND)
+              if (params.query) {
+                const words = params.query
+                  .toLowerCase()
+                  .split(/\s+/)
+                  .filter((w) => w.length > 0);
+                for (const word of words) {
+                  const raw = await client.search({ text: word }, { uid: true });
+                  const wordSet = new Set<number>(raw || []);
+                  uids = uids.filter((u) => wordSet.has(u));
+                }
+              }
+
+              // fromMe: union of own-address FROM searches, then intersect
+              if (params.fromMe && ownAddresses.length > 0) {
+                const fromMeSet = new Set<number>();
+                for (const addr of ownAddresses) {
+                  const raw = await client.search({ from: addr }, { uid: true });
+                  for (const u of (raw || [])) fromMeSet.add(u);
+                }
+                uids = uids.filter((u) => fromMeSet.has(u));
+              }
+
+              if (uids.length === 0) return;
+
+              uids.sort((a, b) => b - a);
+              const take = uids.slice(0, limit - allMessages.length);
+
+              for await (const msg of client.fetch(
+                take as unknown as string,
+                { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true },
+                { uid: true },
+              )) {
+                allMessages.push(
+                  formatSummary(msg as unknown as Record<string, unknown>, mb.path, account.name),
+                );
+              }
+            });
+          } catch {
+            // Skip inaccessible mailboxes
+          }
+        }
+      });
+    }
+
+    allMessages.sort((a, b) => b.dateReceived.localeCompare(a.dateReceived));
+    const page = allMessages.slice(0, limit);
+
+    return { success: true, data: { messages: page, total: page.length, hasMore: false } };
+  } catch (e: unknown) {
+    return { success: false, error: String(e) };
+  }
+}
+
+export async function moveMessage(
+  params: { messageId: string; targetMailbox: string },
+  config: Config,
+): Promise<JXAResult<{ success: boolean }>> {
+  try {
+    const ref = decodeMessageRef(params.messageId);
+    if (!ref) return { success: false, error: `Invalid message ID: ${params.messageId}` };
+
+    const account = findAccount(config, ref.account);
+    await withMailbox(account, ref.mailbox, async (client) => {
+      await client.messageMove(String(ref.uid), params.targetMailbox, { uid: true });
+    });
+
+    return { success: true, data: { success: true } };
+  } catch (e: unknown) {
+    return { success: false, error: String(e) };
+  }
+}
+
+export async function markMessage(
+  params: { messageId: string | string[]; isRead?: boolean; isFlagged?: boolean },
+  config: Config,
+): Promise<JXAResult<{ success: boolean; updated: number }>> {
+  try {
+    const ids = Array.isArray(params.messageId) ? params.messageId : [params.messageId];
+    let updated = 0;
+
+    // Group by account+mailbox for efficient batching
+    const groups = new Map<string, { account: string; mailbox: string; uids: number[] }>();
+    for (const id of ids) {
+      const ref = decodeMessageRef(id);
+      if (!ref) continue;
+      const key = `${ref.account}::${ref.mailbox}`;
+      if (!groups.has(key)) groups.set(key, { account: ref.account, mailbox: ref.mailbox, uids: [] });
+      groups.get(key)!.uids.push(ref.uid);
+    }
+
+    if (groups.size === 0) return { success: false, error: "No valid message IDs provided" };
+
+    for (const { account: accountName, mailbox, uids } of groups.values()) {
+      const account = findAccount(config, accountName);
+      const uidSet = uids.join(",");
+
+      await withMailbox(account, mailbox, async (client) => {
+        if (params.isRead === true) await client.messageFlagsAdd(uidSet, ["\\Seen"], { uid: true });
+        if (params.isRead === false) await client.messageFlagsRemove(uidSet, ["\\Seen"], { uid: true });
+        if (params.isFlagged === true) await client.messageFlagsAdd(uidSet, ["\\Flagged"], { uid: true });
+        if (params.isFlagged === false) await client.messageFlagsRemove(uidSet, ["\\Flagged"], { uid: true });
+      });
+
+      updated += uids.length;
+    }
+
+    return { success: true, data: { success: true, updated } };
+  } catch (e: unknown) {
+    return { success: false, error: String(e) };
+  }
+}
+
+export async function deleteMessage(
+  params: { messageId: string | string[]; permanent?: boolean },
+  config: Config,
+): Promise<JXAResult<{ success: boolean; deleted: number }>> {
+  try {
+    const ids = Array.isArray(params.messageId) ? params.messageId : [params.messageId];
+    let deleted = 0;
+
+    const groups = new Map<string, { account: string; mailbox: string; uids: number[] }>();
+    for (const id of ids) {
+      const ref = decodeMessageRef(id);
+      if (!ref) continue;
+      const key = `${ref.account}::${ref.mailbox}`;
+      if (!groups.has(key)) groups.set(key, { account: ref.account, mailbox: ref.mailbox, uids: [] });
+      groups.get(key)!.uids.push(ref.uid);
+    }
+
+    if (groups.size === 0) return { success: false, error: "No valid message IDs provided" };
+
+    for (const { account: accountName, mailbox, uids } of groups.values()) {
+      const account = findAccount(config, accountName);
+      const trash = account.trashMailbox ?? "Deleted Messages";
+      const uidSet = uids.join(",");
+
+      await withMailbox(account, mailbox, async (client) => {
+        if (params.permanent) {
+          // Flag as deleted and permanently remove
+          await client.messageDelete(uidSet, { uid: true });
+        } else {
+          await client.messageMove(uidSet, trash, { uid: true });
+        }
+      });
+
+      deleted += uids.length;
+    }
+
+    return { success: true, data: { success: true, deleted } };
+  } catch (e: unknown) {
+    return { success: false, error: String(e) };
+  }
+}

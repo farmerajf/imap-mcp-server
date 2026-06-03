@@ -2,6 +2,7 @@
 export interface MailAccount {
   name: string;
   email: string;
+  aliases: string[];
   enabled: boolean;
   accountType: string;
 }
@@ -28,6 +29,8 @@ export interface MessageSummary {
   isFlagged: boolean;
   hasAttachments: boolean;
   previewText: string;
+  mailbox: string;
+  account: string;
 }
 
 // Full message detail
@@ -38,16 +41,29 @@ export interface MessageDetail extends MessageSummary {
     bcc: string[];
   };
   body: string;
+  htmlBody?: string;
   attachments: Attachment[];
   headers?: Record<string, string>;
-  mailbox: string;
-  account: string;
 }
 
 export interface Attachment {
   name: string;
   size: number;
   mimeType: string;
+}
+
+// Downloaded attachment result
+export interface DownloadedAttachment {
+  success: boolean;
+  path: string;
+  filename: string;
+  size: number;
+  mimeType: string;
+}
+
+export interface DownloadedAttachments {
+  success: boolean;
+  files: DownloadedAttachment[];
 }
 
 // Mailbox summary for overview
@@ -63,24 +79,9 @@ export interface AccountSummary {
   mailboxes: MailboxSummary[];
 }
 
-// JXA execution result
+// Generic result type (named JXAResult for historical reasons — used by both JXA and IMAP layers)
 export interface JXAResult<T> {
   success: boolean;
   data?: T;
   error?: string;
-}
-
-// Error codes
-export type ErrorCode =
-  | "MAIL_NOT_RUNNING"
-  | "ACCOUNT_NOT_FOUND"
-  | "MAILBOX_NOT_FOUND"
-  | "MESSAGE_NOT_FOUND"
-  | "SEND_FAILED"
-  | "TIMEOUT"
-  | "JXA_ERROR";
-
-export interface MailError {
-  error: string;
-  code: ErrorCode;
 }
