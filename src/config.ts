@@ -22,6 +22,8 @@ export interface Config {
   basePath?: string;
   maxResults: number;
   accounts: ImapAccountConfig[];
+  allowedOrigins?: string[];
+  requireAuthHeader?: boolean;
 }
 
 const DEFAULT_CONFIG_PATH = "./config.json";
@@ -80,5 +82,7 @@ function applyDefaults(config: Partial<Config>): Config {
     basePath: config.basePath,
     maxResults: config.maxResults || 50,
     accounts: config.accounts || [],
+    allowedOrigins: config.allowedOrigins,
+    requireAuthHeader: config.requireAuthHeader ?? false,
   };
 }
