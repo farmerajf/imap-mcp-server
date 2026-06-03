@@ -36,23 +36,14 @@ function startHttpServer(config: Config): void {
   // --- Security middleware ---
 
   /**
-   * Validate API key. Accepts either:
-   *   - URL path segment (/:apiKey/mcp) — for backwards compatibility
-   *   - Authorization: Bearer <key> header — preferred; key never appears in logs
-   *
-   * When requireAuthHeader is true, the URL key is not accepted and the
-   * Authorization header is mandatory.
+   * Validate API key from URL path segment (/:apiKey/mcp).
+   * Also accepts Authorization: Bearer <key> header as an alternative,
+   * but the URL key is always the primary method (Claude puts the key in the URL).
    */
   function validateApiKey(req: Request, res: Response, next: NextFunction): void {
-    const headerKey = extractBearerToken(req);
     const urlKey = Array.isArray(req.params.apiKey) ? req.params.apiKey[0] : req.params.apiKey;
-
-    let providedKey: string | undefined;
-    if (config.requireAuthHeader) {
-      providedKey = headerKey;
-    } else {
-      providedKey = headerKey ?? urlKey;
-    }
+    const headerKey = extractBearerToken(req);
+    const providedKey = urlKey ?? headerKey;
 
     if (!providedKey || providedKey !== config.apiKey) {
       console.warn(
@@ -206,9 +197,6 @@ function startHttpServer(config: Config): void {
     if (basePath) console.log(`[server] External base path: ${basePath}`);
     if (config.allowedOrigins?.length) {
       console.log(`[server] Allowed origins: ${config.allowedOrigins.join(", ")}`);
-    }
-    if (config.requireAuthHeader) {
-      console.log("[server] Requiring Authorization: Bearer header (URL key disabled)");
     }
   });
 
