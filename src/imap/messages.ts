@@ -10,6 +10,21 @@ import {
   decodeMessageRef,
 } from "./client.js";
 
+/**
+ * Build a nested binary OR criteria for IMAP TEXT search across multiple words.
+ * IMAP OR takes exactly two operands, so for N>2 words we nest recursively:
+ *   OR(w1, OR(w2, OR(w3, w4)))
+ *
+ * OR semantics: a message matches if it contains ANY of the words anywhere
+ * (subject, sender, body, headers). This is intentional — callers use the
+ * `query` field for broad topic/sender discovery, not phrase matching.
+ * For exact phrase matching use the `subject` or `from` filters instead.
+ */
+function buildOrTextCriteria(words: string[]): Record<string, unknown> {
+  if (words.length === 1) return { text: words[0] };
+  return { or: [{ text: words[0] }, buildOrTextCriteria(words.slice(1))] };
+}
+
 function hasAttachmentParts(bodyStructure: unknown): boolean {
   if (!bodyStructure || typeof bodyStructure !== "object") return false;
   const bs = bodyStructure as Record<string, unknown>;
@@ -259,25 +274,30 @@ export async function searchMessages(
               );
               let uids: number[] = rawBase || [];
 
-              // Multi-word query: build a single IMAP SEARCH with all words as
-              // separate TEXT criteria — the server ANDs them in one round-trip.
-              // imapflow accepts an array under the `and` key for this pattern.
+              // Query: OR semantics — a message matches if it contains ANY of the
+              // words anywhere (subject, sender, body, headers).
+              //
+              // Tokens that are purely punctuation or single characters are
+              // stripped before the IMAP search because iCloud treats them as
+              // stopwords and returns 0 results, which would incorrectly zero
+              // out the entire result set via intersection. If no meaningful
+              // tokens survive filtering, the query dimension is skipped
+              // entirely (returning all base-criteria results).
               if (params.query) {
                 const words = params.query
                   .toLowerCase()
                   .split(/\s+/)
-                  .filter((w) => w.length > 0);
+                  .filter((w) => w.length >= 2 && /[a-z0-9]/i.test(w));
+
                 if (words.length > 0) {
-                  // Build criteria: {and: [{text:"w1"},{text:"w2"},...]}
-                  // For a single word fall back to plain {text: word}
-                  const textCriteria =
-                    words.length === 1
-                      ? { text: words[0] }
-                      : { and: words.map((w) => ({ text: w })) };
+                  const textCriteria = buildOrTextCriteria(words);
                   const raw = await client.search(textCriteria, { uid: true });
                   const textSet = new Set<number>(raw || []);
                   uids = uids.filter((u) => textSet.has(u));
                 }
+                // If words is empty (all tokens stripped), skip TEXT filter —
+                // the caller used a wildcard/punctuation-only query and wants
+                // all messages matching the base criteria.
               }
 
               // fromMe: union of own-address FROM searches, then intersect

@@ -102,9 +102,9 @@ export function createServer(config: Config): McpServer {
   // search_messages
   server.tool(
     "search_messages",
-    "Search messages using server-side IMAP filters. Multi-word queries match messages where all words appear anywhere in the message. All filters are ANDed.",
+    "Search messages using server-side IMAP filters. All filters are ANDed. The `query` field uses OR semantics — a message matches if it contains ANY of the space-separated words (good for multi-topic/sender discovery). For precise field matching use `subject`, `from`, or `to` instead.",
     {
-      query: z.string().optional().describe("Full-text search — every word must appear somewhere in the message"),
+      query: z.string().optional().describe("Full-text OR search — message matches if it contains any of the words. Use subject/from/to for exact field matching."),
       account: z.string().optional().describe("Limit to a specific account"),
       mailbox: z.string().optional().describe("Limit to a specific mailbox"),
       from: z.string().optional().describe("Filter by sender address or name"),
