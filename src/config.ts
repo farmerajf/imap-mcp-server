@@ -23,6 +23,14 @@ export interface Config {
   maxResults: number;
   accounts: ImapAccountConfig[];
   allowedOrigins?: string[];
+  /**
+   * Mailboxes to skip when running cross-mailbox searches (no mailbox filter).
+   * FROM/DATE/FLAG criteria are server-indexed and fast regardless; TEXT/BODY
+   * criteria trigger a full per-message scan on iCloud which makes large or
+   * rarely-used mailboxes (Junk, Trash, etc.) disproportionately slow.
+   * Defaults to ["Junk", "Deleted Messages", "Trash", "Spam", "Archive"].
+   */
+  excludeSearchMailboxes?: string[];
 }
 
 const DEFAULT_CONFIG_PATH = "./config.json";
@@ -82,5 +90,12 @@ function applyDefaults(config: Partial<Config>): Config {
     maxResults: config.maxResults || 50,
     accounts: config.accounts || [],
     allowedOrigins: config.allowedOrigins,
+    excludeSearchMailboxes: config.excludeSearchMailboxes ?? [
+      "Junk",
+      "Deleted Messages",
+      "Trash",
+      "Spam",
+      "Archive",
+    ],
   };
 }

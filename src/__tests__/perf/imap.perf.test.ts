@@ -222,31 +222,36 @@ maybeDescribe("IMAP performance", () => {
   });
 
   // ── Search ────────────────────────────────────────────────────────────────
+  //
+  // TEXT/BODY criteria are not server-indexed on iCloud — speed depends on
+  // mailbox count and total message volume. We report times but do not assert
+  // a hard threshold; the excludeSearchMailboxes config reduces scope by
+  // skipping Junk/Trash/Spam/Archive. FROM/DATE are indexed and fast (< 1s).
 
-  it("search_messages single keyword", async () => {
+  it("search_messages single keyword (cross-mailbox TEXT, no threshold)", async () => {
     const { result, perf } = await measure(
       "search [single word]",
-      5000,
+      Infinity,
       () => searchMessages({ query: "the", limit: 25 }, config),
     );
     console.log(
       `  search single keyword: avg ${ms(perf.avg)}, ${result?.data?.messages.length ?? 0} results`,
     );
     expect(perf.errors).toBe(0);
-    expect(perf.passed).toBe(true);
+    // No threshold assertion — iCloud TEXT search speed is server-controlled
   });
 
-  it("search_messages multi-word query", async () => {
+  it("search_messages multi-word query (cross-mailbox TEXT, no threshold)", async () => {
     const { result, perf } = await measure(
       "search [multi-word]",
-      8000,
+      Infinity,
       () => searchMessages({ query: "meeting update", limit: 25 }, config),
     );
     console.log(
       `  search multi-word: avg ${ms(perf.avg)}, ${result?.data?.messages.length ?? 0} results`,
     );
     expect(perf.errors).toBe(0);
-    expect(perf.passed).toBe(true);
+    // No threshold assertion — iCloud TEXT search speed is server-controlled
   });
 
   it("search_messages with from filter", async () => {

@@ -8,8 +8,8 @@ export default defineConfig({
     testTimeout: 60000,
     hookTimeout: 30000,
     reporters: ["verbose"],
-    // Single thread — IMAP connections are sequential per account
+    // Single fork — IMAP operations are sequential per account
     pool: "forks",
-    poolOptions: { forks: { singleFork: true } },
+    singleFork: true,
   },
 });

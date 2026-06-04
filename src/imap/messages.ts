@@ -226,9 +226,16 @@ export async function searchMessages(
       if (allMessages.length >= limit) break;
 
       await withClient(account, async (client) => {
+        const excludeSet = new Set(
+          (config.excludeSearchMailboxes ?? []).map((m) => m.toLowerCase()),
+        );
         const mbList = params.mailbox
           ? [{ path: params.mailbox }]
-          : (await client.list()).filter((mb) => !mb.flags.has("\\Noselect"));
+          : (await client.list()).filter(
+              (mb) =>
+                !mb.flags.has("\\Noselect") &&
+                !excludeSet.has(mb.path.toLowerCase()),
+            );
 
         for (const mb of mbList) {
           if (allMessages.length >= limit) break;
