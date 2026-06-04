@@ -26,7 +26,7 @@ function successResponse(data: unknown) {
 }
 
 export function createServer(config: Config): McpServer {
-  const server = new McpServer({ name: "apple-mail", version: "2.0.0" });
+  const server = new McpServer({ name: "imap-mcp", version: "2.0.0" });
 
   // list_accounts
   server.tool(

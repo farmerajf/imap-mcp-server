@@ -1,6 +1,6 @@
-# Apple Mail MCP Server
+# IMAP MCP Server
 
-MCP server providing programmatic access to Apple Mail on macOS via JXA.
+MCP server providing programmatic access to any IMAP email account.
 
 ## Build & Run
 
@@ -13,34 +13,35 @@ npm run dev      # tsc --watch
 
 ## Transport modes
 
-Configured via `config.json` (or `CONFIG_PATH` env var), CLI args (`--stdio`/`--sse`), or `MCP_TRANSPORT` env var. CLI args take priority.
+Configured via `config.json` (or `CONFIG_PATH` env var) or CLI args (`--stdio`).
 
 - **stdio** (default): For Claude Desktop and local use
-- **sse**: HTTP server with SSE transport for remote access (Claude Web, iOS, etc.)
+- **http**: HTTP server with Streamable HTTP transport for remote access (Claude Web, iOS, etc.)
 
-SSE mode requires `port` and `apiKey` in config.json. Auth uses API key in the URL path: `GET /:apiKey/sse`, `POST /:apiKey/messages`. Optional `basePath` for reverse proxy support (e.g. Tailscale Funnel with `--set-path`).
+HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the URL path: `POST /:apiKey/mcp`. Optional `basePath` for reverse proxy support (e.g. Tailscale Funnel). Optional `allowedOrigins` to restrict to specific browser origins (e.g. `["https://claude.ai"]`).
 
 ## Architecture
 
-- **Entry point**: `src/index.ts` — transport selection (stdio vs SSE/Express)
+- **Entry point**: `src/index.ts` — transport selection (stdio vs HTTP/Express)
 - **Config**: `src/config.ts` — loads config.json, validates per transport mode
 - **Server**: `src/server.ts` — registers all MCP tools with Zod schemas
-- **JXA layer**: `src/jxa/` — each file exports functions that build JXA scripts and execute them via `osascript -l JavaScript`
-  - `executor.ts` — runs JXA scripts as child processes, parses JSON output
-  - `accounts.jxa.ts` — account listing
-  - `mailboxes.jxa.ts` — mailbox listing and summary
-  - `messages.jxa.ts` — message list, get, search, move, mark, delete
-  - `compose.jxa.ts` — send, reply, forward
+- **IMAP layer**: `src/imap/` — direct IMAP via imapflow, no Mail.app required
+  - `client.ts` — connection management, opaque message ID encoding
+  - `accounts.ts` — account listing from config
+  - `mailboxes.ts` — mailbox listing and summary (concurrent STATUS)
+  - `messages.ts` — list, get, search, move, mark, delete
+  - `compose.ts` — create_draft, reply_to_message, forward_message (APPEND to Drafts)
+  - `attachments.ts` — download attachments
 - **Types**: `src/types.ts`
-- **Utils**: `src/utils.ts` — deep link builder, text helpers
+- **Utils**: `src/utils.ts` — deep link builder, text helpers, query utilities
 
 ## Key patterns
 
-- All JXA scripts read args from `__args` env var (JSON), output JSON to stdout
-- JXA scripts are embedded as template strings in TypeScript — not separate files
-- The executor has configurable timeouts (30s default, 60s for searches)
-- All tools return consistent error format: `{ error: string }`
-- SSE mode creates a new McpServer instance per connection (same pattern as obsidian-mcp-server)
+- One persistent ImapFlow client per account (lazy connect, kept alive)
+- Message IDs are opaque base64url-encoded refs (`account + mailbox + uid`) so callers never need to pass account/mailbox separately to move/mark/delete/reply/forward
+- All compose tools create drafts only (IMAP APPEND) — user sends from Mail.app
+- Search uses server-side IMAP criteria (FROM/DATE/FLAG are indexed and fast; TEXT is full-scan)
+- Default search range: last 30 days (pass `all_time: true` to override)
 
 ## Configuration
 
@@ -49,12 +50,45 @@ SSE mode requires `port` and `apiKey` in config.json. Auth uses API key in the U
 ```json
 {
   "transport": "stdio",
-  "port": 3031,
+  "port": 3032,
   "apiKey": "your-secret-key",
-  "basePath": "/apple-mail-mcp",
-  "draftMode": false,
-  "excludeMailboxes": ["Junk", "Deleted Messages"]
+  "basePath": "/imap-mcp",
+  "allowedOrigins": ["https://claude.ai"],
+  "excludeSearchMailboxes": ["Junk", "Deleted Messages", "Trash", "Spam", "Archive"],
+  "accounts": [
+    {
+      "name": "iCloud",
+      "host": "imap.mail.me.com",
+      "port": 993,
+      "secure": true,
+      "user": "you@icloud.com",
+      "password": "app-specific-password",
+      "draftsMailbox": "Drafts",
+      "sentMailbox": "Sent Messages",
+      "trashMailbox": "Deleted Messages"
+    }
+  ]
 }
 ```
 
-Env var overrides: `MAIL_DEFAULT_ACCOUNT`, `MAIL_DRAFT_MODE`.
+iCloud requires an app-specific password from appleid.apple.com → Sign-In & Security → App-Specific Passwords.
+
+## Testing
+
+Every change must be accompanied by tests. Before implementing any feature or fix, ensure existing behaviour is covered to prevent regression.
+
+```bash
+npm test           # run all tests
+npm run test:watch # watch mode
+npm run coverage   # coverage report
+npm run test:perf  # integration perf tests (requires config.json with real credentials)
+```
+
+- Unit tests live in `src/__tests__/` mirroring the source tree
+- Mock `executeJXA` / IMAP client with `vi.mock` to test modules without a live server
+- Pure helper functions (utils, config, search logic) must have full unit test coverage
+- New tools and bug fixes must each include at least one test proving the behaviour
+
+## Project tracking
+
+Work tickets are tracked in the Obsidian base: [Apple Mail MCP server.base](obsidian://open?vault=Personal&file=Projects%2FApple%20Mail%20MCP%20server%2FApple%20Mail%20MCP%20server.base)
