@@ -55,7 +55,7 @@ export function createServer(config: Config): McpServer {
   // get_mailbox_summary
   server.tool(
     "get_mailbox_summary",
-    "Quick overview of unread counts and message totals across all mailboxes",
+    "Returns unread counts and total message counts for every mailbox across all accounts. Response shape: { accounts: [{ name, mailboxes: [{ name, unreadCount, totalCount, latestMessageDate }] }] }. Good as an opening triage call — a single tool call reveals which mailboxes have unread mail without fetching any messages.",
     {},
     async () => {
       const result = await getMailboxSummary(config);
@@ -67,17 +67,29 @@ export function createServer(config: Config): McpServer {
   // list_messages
   server.tool(
     "list_messages",
-    "List messages in a mailbox with pagination",
+    "List messages in a mailbox, newest-first by default. Supports pagination and date filtering. Use date_from to scope to recent mail. Results include previewText (first 200 chars of body) so you can triage without calling get_message.",
     {
       mailbox: z.string().describe('Mailbox name e.g. "INBOX"'),
-      account: z.string().optional().describe("Account name (from list_accounts)"),
+      account: z.string().optional().describe("Account name as returned by list_accounts. Defaults to first configured account."),
       limit: z.number().min(1).max(100).optional().describe("Number of messages (default 25, max 100)"),
-      offset: z.number().min(0).optional().describe("Pagination offset (default 0)"),
-      unread_only: z.boolean().optional().describe("Only return unread messages"),
+      offset: z.number().min(0).optional().describe("Pagination offset (default 0). Use with hasMore in the response to page."),
+      unread_only: z.boolean().optional().describe("Only return unread messages (IMAP UNSEEN flag)"),
+      date_from: z.string().optional().describe("Only messages received on or after this date (ISO format, e.g. 2026-06-01)"),
+      date_to: z.string().optional().describe("Only messages received before this date (ISO format)"),
+      sort: z.enum(["date_desc", "date_asc"]).optional().describe("Sort order (default date_desc — newest first)"),
     },
-    async ({ mailbox, account, limit, offset, unread_only }) => {
+    async ({ mailbox, account, limit, offset, unread_only, date_from, date_to, sort }) => {
       const result = await listMessages(
-        { mailbox, account, limit: limit ?? 25, offset: offset ?? 0, unreadOnly: unread_only },
+        {
+          mailbox,
+          account,
+          limit: limit ?? 25,
+          offset: offset ?? 0,
+          unreadOnly: unread_only,
+          dateFrom: date_from,
+          dateTo: date_to,
+          sort: sort as "date_desc" | "date_asc" | undefined,
+        },
         config,
       );
       if (!result.success) return errorResponse(result.error!);
@@ -102,21 +114,30 @@ export function createServer(config: Config): McpServer {
   // search_messages
   server.tool(
     "search_messages",
-    "Search messages using server-side IMAP filters. All filters are ANDed. The `query` field uses OR semantics — a message matches if it contains ANY of the space-separated words (good for multi-topic/sender discovery). For precise field matching use `subject`, `from`, or `to` instead.",
+    "Search messages using server-side IMAP filters. All filters are ANDed. Results are newest-first by default and include previewText. Default date range is the last 30 days — pass all_time: true to search all history. Pagination: use offset + the returned hasMore flag to page through results.",
     {
-      query: z.string().optional().describe("Full-text OR search — message matches if it contains any of the words. Use subject/from/to for exact field matching."),
-      account: z.string().optional().describe("Limit to a specific account"),
-      mailbox: z.string().optional().describe("Limit to a specific mailbox"),
-      from: z.string().optional().describe("Filter by sender address or name"),
-      to: z.string().optional().describe("Filter by recipient address"),
-      from_me: z.boolean().optional().describe("Only show messages sent from your own addresses"),
-      subject: z.string().optional().describe("Filter by subject (substring match)"),
-      body_query: z.string().optional().describe("Search body text specifically"),
-      date_from: z.string().optional().describe("Messages on or after this date (ISO format)"),
+      query: z.string().optional().describe(
+        "Full-text OR search across subject, sender, body, and headers — message matches if it contains ANY of the space-separated words. Tokens shorter than 2 chars are ignored. For exact field matching use subject/from/to instead.",
+      ),
+      account: z.string().optional().describe(
+        "Account name as returned by list_accounts. An unrecognised name returns an error. Omit to search all accounts.",
+      ),
+      mailbox: z.string().optional().describe("Limit to a specific mailbox. Omit to search all non-excluded mailboxes."),
+      from: z.string().optional().describe("Filter by sender address or name (server-indexed, fast)"),
+      to: z.string().optional().describe("Filter by recipient address (server-indexed, fast)"),
+      from_me: z.boolean().optional().describe("Only show messages sent from your own configured addresses"),
+      subject: z.string().optional().describe("Filter by subject substring (server-indexed, fast)"),
+      body_query: z.string().optional().describe("Search body text (may be slower than other filters)"),
+      date_from: z.string().optional().describe(
+        "Messages on or after this date (ISO format). Defaults to 30 days ago — pass all_time: true to override.",
+      ),
       date_to: z.string().optional().describe("Messages before this date (ISO format)"),
-      is_unread: z.boolean().optional().describe("Filter by read status"),
-      is_flagged: z.boolean().optional().describe("Filter by flag status"),
-      limit: z.number().min(1).max(100).optional().describe("Max results (default 25, max 100)"),
+      all_time: z.boolean().optional().describe("Search all history — disables the 30-day default date_from"),
+      is_unread: z.boolean().optional().describe("true = unread only, false = read only"),
+      is_flagged: z.boolean().optional().describe("true = flagged only, false = unflagged only"),
+      limit: z.number().min(1).max(100).optional().describe("Max results per page (default 25, max 100)"),
+      offset: z.number().min(0).optional().describe("Pagination offset (default 0). Use with hasMore to page."),
+      sort: z.enum(["date_desc", "date_asc"]).optional().describe("Sort order (default date_desc — newest first)"),
     },
     async (params) => {
       const result = await searchMessages(
@@ -131,9 +152,12 @@ export function createServer(config: Config): McpServer {
           bodyQuery: params.body_query,
           dateFrom: params.date_from,
           dateTo: params.date_to,
+          allTime: params.all_time,
           isUnread: params.is_unread,
           isFlagged: params.is_flagged,
           limit: params.limit ?? 25,
+          offset: params.offset ?? 0,
+          sort: params.sort as "date_desc" | "date_asc" | undefined,
         },
         config,
       );

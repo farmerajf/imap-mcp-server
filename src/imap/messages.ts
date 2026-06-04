@@ -2,7 +2,7 @@ import { simpleParser, type AddressObject } from "mailparser";
 import type { Config } from "../config.js";
 import { findAccount } from "../config.js";
 import type { JXAResult, MessageSummary, MessageDetail, Attachment } from "../types.js";
-import { buildMailDeepLink, stripMessageIdBrackets } from "../utils.js";
+import { buildMailDeepLink, stripMessageIdBrackets, stripHtml } from "../utils.js";
 import {
   withClient,
   withMailbox,
@@ -16,9 +16,8 @@ import {
  *   OR(w1, OR(w2, OR(w3, w4)))
  *
  * OR semantics: a message matches if it contains ANY of the words anywhere
- * (subject, sender, body, headers). This is intentional — callers use the
- * `query` field for broad topic/sender discovery, not phrase matching.
- * For exact phrase matching use the `subject` or `from` filters instead.
+ * (subject, sender, body, headers). For exact field matching use `subject`,
+ * `from`, or `to` filters instead.
  */
 function buildOrTextCriteria(words: string[]): Record<string, unknown> {
   if (words.length === 1) return { text: words[0] };
@@ -44,10 +43,21 @@ function addressList(obj: AddressObject | AddressObject[] | undefined): string[]
   return items.flatMap((ao) => ao.value.map((e) => e.address).filter(Boolean) as string[]);
 }
 
+/**
+ * Extract a plain-text preview from a raw body buffer.
+ * Takes the first 1000 bytes, strips HTML, collapses whitespace, truncates to 200 chars.
+ */
+function extractPreview(bodyBuffer: Buffer | undefined): string {
+  if (!bodyBuffer || bodyBuffer.length === 0) return "";
+  const raw = bodyBuffer.subarray(0, 1000).toString("utf-8");
+  return stripHtml(raw).slice(0, 200).trim();
+}
+
 function formatSummary(
   msg: Record<string, unknown>,
   mailbox: string,
   accountName: string,
+  bodyBuffer?: Buffer,
 ): MessageSummary {
   const envelope = (msg.envelope as Record<string, unknown>) ?? {};
   const flags = (msg.flags as Set<string>) ?? new Set();
@@ -79,7 +89,7 @@ function formatSummary(
     isRead: flags.has("\\Seen"),
     isFlagged: flags.has("\\Flagged"),
     hasAttachments: hasAttachmentParts(msg.bodyStructure),
-    previewText: "",
+    previewText: extractPreview(bodyBuffer ?? (msg.bodyParts as Map<string, Buffer> | undefined)?.get("TEXT")),
     mailbox,
     account: accountName,
   };
@@ -92,6 +102,9 @@ export async function listMessages(
     limit?: number;
     offset?: number;
     unreadOnly?: boolean;
+    dateFrom?: string;
+    dateTo?: string;
+    sort?: "date_desc" | "date_asc";
   },
   config: Config,
 ): Promise<JXAResult<{ messages: MessageSummary[]; total: number; hasMore: boolean }>> {
@@ -99,14 +112,23 @@ export async function listMessages(
     const account = findAccount(config, params.account);
     const limit = Math.min(params.limit ?? 25, 100);
     const offset = params.offset ?? 0;
+    const sortAsc = params.sort === "date_asc";
 
     return withMailbox(account, params.mailbox, async (client) => {
-      const criteria = params.unreadOnly ? { seen: false } : { all: true };
-      const rawUids = await client.search(criteria, { uid: true });
+      // Build search criteria — all are server-side IMAP operations
+      const criteria: Record<string, unknown> = {};
+      if (params.unreadOnly) criteria.seen = false;
+      if (params.dateFrom) criteria.since = new Date(params.dateFrom);
+      if (params.dateTo) criteria.before = new Date(params.dateTo);
+
+      const rawUids = await client.search(
+        Object.keys(criteria).length ? criteria : { all: true },
+        { uid: true },
+      );
       const allUids: number[] = rawUids || [];
 
-      // Highest UIDs are newest — sort descending
-      allUids.sort((a, b) => b - a);
+      // Higher UIDs correspond to newer messages
+      allUids.sort((a, b) => (sortAsc ? a - b : b - a));
       const total = allUids.length;
       const pageUids = allUids.slice(offset, offset + limit);
 
@@ -117,17 +139,19 @@ export async function listMessages(
       const messages: MessageSummary[] = [];
       for await (const msg of client.fetch(
         pageUids as unknown as string,
-        { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true },
+        { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, bodyParts: ["TEXT"] },
         { uid: true },
       )) {
         messages.push(formatSummary(msg as unknown as Record<string, unknown>, params.mailbox, account.name));
       }
 
-      // Re-sort to UID descending order (fetch order is not guaranteed)
+      // Re-sort to match the requested direction (fetch order is not guaranteed)
       messages.sort((a, b) => {
         const ra = decodeMessageRef(a.id);
         const rb = decodeMessageRef(b.id);
-        return (rb?.uid ?? 0) - (ra?.uid ?? 0);
+        return sortAsc
+          ? (ra?.uid ?? 0) - (rb?.uid ?? 0)
+          : (rb?.uid ?? 0) - (ra?.uid ?? 0);
       });
 
       return { success: true, data: { messages, total, hasMore: offset + limit < total } };
@@ -206,6 +230,8 @@ export async function getMessage(
   }
 }
 
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
 export async function searchMessages(
   params: {
     query?: string;
@@ -220,12 +246,22 @@ export async function searchMessages(
     isUnread?: boolean;
     isFlagged?: boolean;
     fromMe?: boolean;
+    allTime?: boolean;
     limit?: number;
+    offset?: number;
+    sort?: "date_desc" | "date_asc";
   },
   config: Config,
 ): Promise<JXAResult<{ messages: MessageSummary[]; total: number; hasMore: boolean }>> {
   try {
     const limit = Math.min(params.limit ?? 25, 100);
+    const offset = params.offset ?? 0;
+    const sortAsc = params.sort === "date_asc";
+    const collectTarget = offset + limit + 1; // +1 so we can detect hasMore
+
+    // Default to last 30 days unless date_from/date_to are set or all_time is true
+    const effectiveDateFrom =
+      params.dateFrom ?? (!params.allTime ? new Date(Date.now() - THIRTY_DAYS_MS).toISOString() : undefined);
 
     const ownAddresses = params.fromMe
       ? config.accounts.map((a) => a.user.toLowerCase())
@@ -238,7 +274,7 @@ export async function searchMessages(
     const allMessages: MessageSummary[] = [];
 
     for (const account of accounts) {
-      if (allMessages.length >= limit) break;
+      if (allMessages.length >= collectTarget) break;
 
       await withClient(account, async (client) => {
         const excludeSet = new Set(
@@ -253,11 +289,11 @@ export async function searchMessages(
             );
 
         for (const mb of mbList) {
-          if (allMessages.length >= limit) break;
+          if (allMessages.length >= collectTarget) break;
 
           try {
             await withMailbox(account, mb.path, async (client) => {
-              // Build base IMAP criteria (all ANDed)
+              // Build base IMAP criteria (all ANDed by IMAP protocol)
               const baseCriteria: Record<string, unknown> = {};
               if (params.from) baseCriteria.from = params.from;
               if (params.to) baseCriteria.to = params.to;
@@ -265,7 +301,7 @@ export async function searchMessages(
               if (params.bodyQuery) baseCriteria.body = params.bodyQuery;
               if (params.isUnread !== undefined) baseCriteria.seen = !params.isUnread;
               if (params.isFlagged !== undefined) baseCriteria.flagged = params.isFlagged;
-              if (params.dateFrom) baseCriteria.since = new Date(params.dateFrom);
+              if (effectiveDateFrom) baseCriteria.since = new Date(effectiveDateFrom);
               if (params.dateTo) baseCriteria.before = new Date(params.dateTo);
 
               const rawBase = await client.search(
@@ -274,15 +310,10 @@ export async function searchMessages(
               );
               let uids: number[] = rawBase || [];
 
-              // Query: OR semantics — a message matches if it contains ANY of the
-              // words anywhere (subject, sender, body, headers).
-              //
-              // Tokens that are purely punctuation or single characters are
-              // stripped before the IMAP search because iCloud treats them as
-              // stopwords and returns 0 results, which would incorrectly zero
-              // out the entire result set via intersection. If no meaningful
-              // tokens survive filtering, the query dimension is skipped
-              // entirely (returning all base-criteria results).
+              // Query: OR semantics — match any word anywhere in the message
+              // (subject, sender, body, headers via IMAP TEXT).
+              // Tokens <2 chars or purely punctuation are stripped to avoid
+              // iCloud stopword handling zeroing out the result set.
               if (params.query) {
                 const words = params.query
                   .toLowerCase()
@@ -295,9 +326,6 @@ export async function searchMessages(
                   const textSet = new Set<number>(raw || []);
                   uids = uids.filter((u) => textSet.has(u));
                 }
-                // If words is empty (all tokens stripped), skip TEXT filter —
-                // the caller used a wildcard/punctuation-only query and wants
-                // all messages matching the base criteria.
               }
 
               // fromMe: union of own-address FROM searches, then intersect
@@ -312,12 +340,13 @@ export async function searchMessages(
 
               if (uids.length === 0) return;
 
-              uids.sort((a, b) => b - a);
-              const take = uids.slice(0, limit - allMessages.length);
+              // Sort by UID (proxy for date) and take enough to fill our collect target
+              uids.sort((a, b) => (sortAsc ? a - b : b - a));
+              const take = uids.slice(0, collectTarget - allMessages.length);
 
               for await (const msg of client.fetch(
                 take as unknown as string,
-                { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true },
+                { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, bodyParts: ["TEXT"] },
                 { uid: true },
               )) {
                 allMessages.push(
@@ -332,10 +361,17 @@ export async function searchMessages(
       });
     }
 
-    allMessages.sort((a, b) => b.dateReceived.localeCompare(a.dateReceived));
-    const page = allMessages.slice(0, limit);
+    // Sort all collected results by dateReceived
+    allMessages.sort((a, b) =>
+      sortAsc
+        ? a.dateReceived.localeCompare(b.dateReceived)
+        : b.dateReceived.localeCompare(a.dateReceived),
+    );
 
-    return { success: true, data: { messages: page, total: page.length, hasMore: false } };
+    const hasMore = allMessages.length > offset + limit;
+    const page = allMessages.slice(offset, offset + limit);
+
+    return { success: true, data: { messages: page, total: allMessages.length, hasMore } };
   } catch (e: unknown) {
     return { success: false, error: String(e) };
   }
@@ -426,7 +462,6 @@ export async function deleteMessage(
 
       await withMailbox(account, mailbox, async (client) => {
         if (params.permanent) {
-          // Flag as deleted and permanently remove
           await client.messageDelete(uidSet, { uid: true });
         } else {
           await client.messageMove(uidSet, trash, { uid: true });

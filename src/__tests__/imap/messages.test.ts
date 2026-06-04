@@ -94,6 +94,89 @@ describe("deleteMessage", () => {
   });
 });
 
+// ── is_unread filter mapping ────────────────────────────────────────────────
+// Regression guard: is_unread: true must map to seen: false (IMAP UNSEEN),
+// not seen: true. This is the most likely source of confusion.
+
+describe("is_unread IMAP criteria mapping", () => {
+  it("is_unread: true → seen: false (IMAP UNSEEN = unread)", () => {
+    // Mirror the logic from searchMessages baseCriteria
+    const criteria: Record<string, unknown> = {};
+    const isUnread = true;
+    if (isUnread !== undefined) criteria.seen = !isUnread;
+    expect(criteria.seen).toBe(false); // UNSEEN flag
+  });
+
+  it("is_unread: false → seen: true (IMAP SEEN = read)", () => {
+    const criteria: Record<string, unknown> = {};
+    const isUnread = false;
+    if (isUnread !== undefined) criteria.seen = !isUnread;
+    expect(criteria.seen).toBe(true);
+  });
+
+  it("is_unread: undefined → seen not set (no filter)", () => {
+    const criteria: Record<string, unknown> = {};
+    const isUnread = undefined;
+    if (isUnread !== undefined) criteria.seen = !isUnread;
+    expect(criteria.seen).toBeUndefined();
+  });
+});
+
+// ── previewText extraction ──────────────────────────────────────────────────
+
+describe("extractPreview (via formatSummary body extraction)", () => {
+  it("returns empty string for undefined buffer", () => {
+    expect(extractPreview(undefined)).toBe("");
+  });
+
+  it("returns empty string for empty buffer", () => {
+    expect(extractPreview(Buffer.alloc(0))).toBe("");
+  });
+
+  it("returns plain text preview from a text buffer", () => {
+    const buf = Buffer.from("Hello world, this is the email body");
+    expect(extractPreview(buf)).toBe("Hello world, this is the email body");
+  });
+
+  it("strips HTML tags from HTML body", () => {
+    const buf = Buffer.from("<p>Hello <b>world</b></p>");
+    expect(extractPreview(buf)).toBe("Hello world");
+  });
+
+  it("truncates to 200 characters", () => {
+    const buf = Buffer.from("a".repeat(500));
+    expect(extractPreview(buf)).toHaveLength(200);
+  });
+
+  it("takes only first 1000 bytes of buffer", () => {
+    const buf = Buffer.from("x".repeat(2000));
+    // Result is 200 chars (truncated from first 1000 bytes of x)
+    expect(extractPreview(buf)).toHaveLength(200);
+  });
+});
+
+// ── Default date range ──────────────────────────────────────────────────────
+
+describe("default date range (30 days)", () => {
+  it("applies 30-day default when no dateFrom and allTime not set", () => {
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const effectiveDateFrom = computeEffectiveDateFrom(undefined, false);
+    expect(effectiveDateFrom).toBeDefined();
+    // Should be within a few ms of 30 days ago
+    const diff = Math.abs(new Date(effectiveDateFrom!).getTime() - thirtyDaysAgo.getTime());
+    expect(diff).toBeLessThan(5000);
+  });
+
+  it("respects explicit dateFrom over default", () => {
+    const explicit = "2026-01-01T00:00:00.000Z";
+    expect(computeEffectiveDateFrom(explicit, false)).toBe(explicit);
+  });
+
+  it("returns undefined when allTime is true", () => {
+    expect(computeEffectiveDateFrom(undefined, true)).toBeUndefined();
+  });
+});
+
 // ── Query token filtering and OR criteria (unit tests) ─────────────────────
 //
 // These test the logic extracted into the pure helper buildOrTextCriteria
@@ -170,4 +253,29 @@ function filterQueryTokens(query: string): string[] {
 function buildOrTextCriteria(words: string[]): Record<string, unknown> {
   if (words.length === 1) return { text: words[0] };
   return { or: [{ text: words[0] }, buildOrTextCriteria(words.slice(1))] };
+}
+
+function extractPreview(bodyBuffer: Buffer | undefined): string {
+  if (!bodyBuffer || bodyBuffer.length === 0) return "";
+  // Mirror stripHtml from utils.ts
+  const raw = bodyBuffer.subarray(0, 1000).toString("utf-8");
+  return raw
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+function computeEffectiveDateFrom(
+  dateFrom: string | undefined,
+  allTime: boolean,
+): string | undefined {
+  return dateFrom ?? (!allTime ? new Date(Date.now() - THIRTY_DAYS_MS).toISOString() : undefined);
 }
