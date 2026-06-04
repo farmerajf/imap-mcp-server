@@ -50,25 +50,27 @@ export async function getMailboxSummary(
       const mbSummaries = await withClient(account, async (client) => {
         const list = await client.list();
         const selectable = list.filter((mb) => !mb.flags.has("\\Noselect"));
-        const results: MailboxSummary[] = [];
 
-        for (const mb of selectable) {
-          try {
+        // Run STATUS concurrently — iCloud supports it and it cuts summary
+        // time from O(n × latency) to roughly O(latency) for n mailboxes.
+        const settled = await Promise.allSettled(
+          selectable.map(async (mb) => {
             const status = await client.status(mb.path, {
               messages: true,
               unseen: true,
             });
-            results.push({
+            return {
               name: mb.path,
               unreadCount: status.unseen ?? 0,
               totalCount: status.messages ?? 0,
               latestMessageDate: null,
-            });
-          } catch {
-            // Skip mailboxes that don't support STATUS
-          }
-        }
-        return results;
+            } as MailboxSummary;
+          }),
+        );
+
+        return settled
+          .filter((r): r is PromiseFulfilledResult<MailboxSummary> => r.status === "fulfilled")
+          .map((r) => r.value);
       });
 
       summaries.push({ name: account.name, mailboxes: mbSummaries });

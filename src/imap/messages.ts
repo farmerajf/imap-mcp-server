@@ -259,16 +259,24 @@ export async function searchMessages(
               );
               let uids: number[] = rawBase || [];
 
-              // Multi-word query: intersect per-word TEXT searches (server-side AND)
+              // Multi-word query: build a single IMAP SEARCH with all words as
+              // separate TEXT criteria — the server ANDs them in one round-trip.
+              // imapflow accepts an array under the `and` key for this pattern.
               if (params.query) {
                 const words = params.query
                   .toLowerCase()
                   .split(/\s+/)
                   .filter((w) => w.length > 0);
-                for (const word of words) {
-                  const raw = await client.search({ text: word }, { uid: true });
-                  const wordSet = new Set<number>(raw || []);
-                  uids = uids.filter((u) => wordSet.has(u));
+                if (words.length > 0) {
+                  // Build criteria: {and: [{text:"w1"},{text:"w2"},...]}
+                  // For a single word fall back to plain {text: word}
+                  const textCriteria =
+                    words.length === 1
+                      ? { text: words[0] }
+                      : { and: words.map((w) => ({ text: w })) };
+                  const raw = await client.search(textCriteria, { uid: true });
+                  const textSet = new Set<number>(raw || []);
+                  uids = uids.filter((u) => textSet.has(u));
                 }
               }
 

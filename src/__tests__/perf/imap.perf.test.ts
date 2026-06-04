@@ -90,6 +90,7 @@ async function measure<T>(
 }
 
 function ms(n: number) {
+  if (!isFinite(n)) return "—";
   return `${n}ms`;
 }
 
