@@ -21,7 +21,6 @@ export interface Config {
   password: string;
   maxResults: number;
   accounts: ImapAccountConfig[];
-  allowedOrigins?: string[];
   /**
    * Mailboxes to skip when running cross-mailbox searches (no mailbox filter).
    * FROM/DATE/FLAG criteria are server-indexed and fast regardless; TEXT/BODY
@@ -80,7 +79,6 @@ function applyDefaults(config: Partial<Config>): Config {
     password: config.password || "",
     maxResults: config.maxResults || 50,
     accounts: config.accounts || [],
-    allowedOrigins: config.allowedOrigins,
     excludeSearchMailboxes: config.excludeSearchMailboxes ?? [
       "Junk",
       "Deleted Messages",
