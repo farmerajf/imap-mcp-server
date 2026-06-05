@@ -44,7 +44,7 @@ describe("loadConfig — stdio mode (--stdio flag)", () => {
     mockedRead.mockReturnValue(
       JSON.stringify({
         port: 3031,
-        apiKey: "key",
+        password: "key",
         accounts: [
           { name: "iCloud", host: "imap.mail.me.com", port: 993, user: "a@b.com", password: "x" },
         ],
@@ -62,31 +62,22 @@ describe("loadConfig — stdio mode (--stdio flag)", () => {
 describe("loadConfig — http mode (no --stdio flag)", () => {
   it("throws when port is missing", () => {
     mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ apiKey: "secret" }));
+    mockedRead.mockReturnValue(JSON.stringify({ password: "secret" }));
     expect(() => loadConfig()).toThrow("valid port");
   });
 
-  it("throws when apiKey is missing", () => {
+  it("throws when password is missing", () => {
     mockedExists.mockReturnValue(true);
     mockedRead.mockReturnValue(JSON.stringify({ port: 3031 }));
-    expect(() => loadConfig()).toThrow("apiKey");
+    expect(() => loadConfig()).toThrow("password");
   });
 
   it("loads valid http config", () => {
     mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, apiKey: "secret" }));
+    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, password: "secret" }));
     const cfg = loadConfig();
     expect(cfg.transport).toBe("http");
     expect(cfg.port).toBe(3031);
-    expect(cfg.apiKey).toBe("secret");
-  });
-
-  it("normalises basePath — adds leading slash and strips trailing slash", () => {
-    mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(
-      JSON.stringify({ port: 3031, apiKey: "key", basePath: "apple-mail/" }),
-    );
-    const cfg = loadConfig();
-    expect(cfg.basePath).toBe("/apple-mail");
+    expect(cfg.password).toBe("secret");
   });
 });

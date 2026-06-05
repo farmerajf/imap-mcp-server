@@ -5,7 +5,7 @@ import type { Config } from "../../config.js";
 const config: Config = {
   transport: "stdio",
   port: 0,
-  apiKey: "",
+  password: "",
   maxResults: 50,
   accounts: [
     {

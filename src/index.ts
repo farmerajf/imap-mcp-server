@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomBytes, createHash } from "node:crypto";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import express, { Request, Response, NextFunction } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -26,178 +27,286 @@ async function startStdioServer(config: Config): Promise<void> {
 function startHttpServer(config: Config): void {
   const transports = new Map<string, StreamableHTTPServerTransport>();
 
+  // --- Token store (persisted to disk so restarts don't force re-auth) ---
+  const TOKENS_FILE = "./tokens.json";
+  const validTokens = new Set<string>(
+    existsSync(TOKENS_FILE)
+      ? (JSON.parse(readFileSync(TOKENS_FILE, "utf8")) as string[])
+      : []
+  );
+  function saveTokens() {
+    writeFileSync(TOKENS_FILE, JSON.stringify([...validTokens]));
+  }
+
+  // Short-lived auth codes: code → { codeChallenge, expires }
+  const pendingCodes = new Map<string, { codeChallenge: string; expires: number }>();
+
   const app = express();
   app.use((req, _res, next) => {
     console.log(`[http] --> ${req.method} ${req.path} from ${req.ip}`);
     next();
   });
   app.use(express.json());
+  app.use(express.urlencoded({ extended: false }));
 
-  // --- Security middleware ---
-
-  /**
-   * Validate API key from URL path segment (/:apiKey/mcp).
-   * Also accepts Authorization: Bearer <key> header as an alternative,
-   * but the URL key is always the primary method (Claude puts the key in the URL).
-   */
-  function validateApiKey(req: Request, res: Response, next: NextFunction): void {
-    const urlKey = Array.isArray(req.params.apiKey) ? req.params.apiKey[0] : req.params.apiKey;
-    const headerKey = extractBearerToken(req);
-    const providedKey = urlKey ?? headerKey;
-
-    if (!providedKey || providedKey !== config.apiKey) {
-      console.warn(
-        `[http] Unauthorized from ${req.ip}: ${providedKey ? "invalid key" : "no key"}`,
-      );
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    next();
+  function externalBase(req: Request): string {
+    const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0] ?? req.protocol;
+    return `${proto}://${req.get("host")}`;
   }
 
-  /**
-   * Restrict by Origin header when allowedOrigins is configured.
-   *
-   * Requests with no Origin header are allowed through — server-side / headless
-   * clients (including Anthropic's own proxy) don't send Origin. Only browsers
-   * send it, and a browser request with an Origin not in the allowlist is blocked.
-   *
-   * This means setting allowedOrigins: ["https://claude.ai"] will:
-   *   - Allow: headless / server-side Claude connections (no Origin)
-   *   - Allow: browser connections from claude.ai (Origin: https://claude.ai)
-   *   - Block: browser connections from any other origin
-   */
-  function validateOrigin(req: Request, res: Response, next: NextFunction): void {
-    const { allowedOrigins } = config;
-    if (!allowedOrigins || allowedOrigins.length === 0) {
-      next();
-      return;
-    }
+  // --- OAuth discovery ---
 
-    const origin = req.headers.origin;
-    if (!origin) {
-      // No origin — headless/server-side client, allow through
-      next();
-      return;
-    }
-
-    if (!allowedOrigins.includes(origin)) {
-      console.warn(`[http] Rejected request from disallowed origin: ${origin}`);
-      res.status(403).json({ error: "Forbidden: origin not allowed" });
-      return;
-    }
-
-    next();
-  }
-
-  // CORS preflight — must respond before auth so browsers can negotiate
-  app.options("/:apiKey/mcp", (req: Request, res: Response) => {
-    setCorsHeaders(req, res, config);
-    res.status(204).end();
+  app.get("/.well-known/oauth-protected-resource", (req: Request, res: Response) => {
+    const base = externalBase(req);
+    res.json({ resource: base, authorization_servers: [base] });
   });
 
-  // Streamable HTTP endpoint — POST (new session or existing session message)
-  app.post(
-    "/:apiKey/mcp",
-    validateOrigin,
-    validateApiKey,
-    async (req: Request, res: Response) => {
-      setCorsHeaders(req, res, config);
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      console.log(
-        `[http] POST /mcp session=${sessionId ?? "none"} (active: ${transports.size})`,
-      );
+  app.get("/.well-known/oauth-authorization-server", (req: Request, res: Response) => {
+    const base = externalBase(req);
+    res.json({
+      issuer: base,
+      authorization_endpoint: `${base}/oauth/authorize`,
+      token_endpoint: `${base}/oauth/token`,
+      registration_endpoint: `${base}/oauth/register`,
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code"],
+      code_challenge_methods_supported: ["S256"],
+    });
+  });
 
-      if (sessionId && transports.has(sessionId)) {
-        const transport = transports.get(sessionId)!;
-        await transport.handleRequest(req, res, req.body);
-        return;
-      }
+  // Dynamic client registration (RFC 7591) — accepts any client, issues a client_id
+  app.post("/oauth/register", (req: Request, res: Response) => {
+    const clientId = randomBytes(16).toString("hex");
+    console.log(`[oauth] Client registered: ${clientId}`);
+    res.status(201).json({
+      ...req.body,
+      client_id: clientId,
+      client_id_issued_at: Math.floor(Date.now() / 1000),
+    });
+  });
 
-      if (sessionId) {
-        console.warn(`[http] POST with stale session: ${sessionId}`);
-        res.status(404).json({ error: "Session not found" });
-        return;
-      }
+  // --- Authorization endpoint: show password form, then redirect with code ---
 
-      console.log("[http] Creating new session");
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-      });
+  const PAGE_STYLES = `
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+           background: #f5f5f5; display: flex; align-items: center;
+           justify-content: center; min-height: 100vh; }
+    .card { background: white; border-radius: 12px; padding: 2rem;
+            box-shadow: 0 4px 24px rgba(0,0,0,.08); width: 100%; max-width: 360px; }
+    h1 { font-size: 1.2rem; margin-bottom: .25rem; }
+    p  { font-size: .875rem; color: #666; margin-bottom: 1.5rem; }
+    label { display: block; font-size: .875rem; font-weight: 500; margin-bottom: .4rem; }
+    input[type=password] { width: 100%; padding: .6rem .8rem; border: 1px solid #ddd;
+                           border-radius: 8px; font-size: 1rem; outline: none; }
+    input[type=password]:focus { border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99,102,241,.15); }
+    .error { color: #dc2626; font-size: .875rem; margin-bottom: 1rem; }
+    button { width: 100%; margin-top: 1rem; padding: .65rem; background: #6366f1;
+             color: white; border: none; border-radius: 8px; font-size: 1rem;
+             cursor: pointer; font-weight: 500; }
+    button:hover { background: #4f46e5; }`;
 
-      transport.onclose = () => {
-        if (transport.sessionId) {
-          console.log(
-            `[http] Session closed: ${transport.sessionId} (active: ${transports.size - 1})`,
-          );
-          transports.delete(transport.sessionId);
-        }
-      };
+  function renderAuthPage(params: {
+    redirect_uri: string;
+    state: string;
+    code_challenge: string;
+    code_challenge_method: string;
+    client_id: string;
+    error?: string;
+  }): string {
+    const { redirect_uri, state, code_challenge, code_challenge_method, client_id, error } = params;
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IMAP MCP — Authorize</title>
+  <style>${PAGE_STYLES}</style>
+</head>
+<body>
+  <div class="card">
+    <h1>IMAP MCP</h1>
+    <p>Enter your password to authorize access.</p>
+    ${error ? `<p class="error">${error}</p>` : ""}
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="redirect_uri" value="${encodeURIComponent(redirect_uri)}">
+      <input type="hidden" name="state" value="${encodeURIComponent(state ?? "")}">
+      <input type="hidden" name="code_challenge" value="${encodeURIComponent(code_challenge)}">
+      <input type="hidden" name="code_challenge_method" value="${encodeURIComponent(code_challenge_method ?? "S256")}">
+      <input type="hidden" name="client_id" value="${encodeURIComponent(client_id ?? "")}">
+      <label for="password">Password</label>
+      <input type="password" id="password" name="password" autofocus autocomplete="current-password">
+      <button type="submit">Authorize</button>
+    </form>
+  </div>
+</body>
+</html>`;
+  }
 
-      const mcpServer = createServer(config);
-      await mcpServer.connect(transport);
-      await transport.handleRequest(req, res, req.body);
+  app.get("/oauth/authorize", (req: Request, res: Response) => {
+    const { redirect_uri, state, code_challenge, code_challenge_method, client_id } =
+      req.query as Record<string, string>;
+    if (!redirect_uri || !code_challenge) {
+      res.status(400).send("Missing required parameters");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html");
+    res.send(renderAuthPage({ redirect_uri, state: state ?? "", code_challenge, code_challenge_method: code_challenge_method ?? "S256", client_id: client_id ?? "" }));
+  });
 
+  app.post("/oauth/authorize", (req: Request, res: Response) => {
+    const { password, redirect_uri, state, code_challenge, code_challenge_method, client_id } =
+      req.body as Record<string, string>;
+
+    const redirectUri = decodeURIComponent(redirect_uri ?? "");
+    if (!redirectUri) { res.status(400).send("Missing redirect_uri"); return; }
+
+    if (password !== config.password) {
+      console.warn("[oauth] Failed authorization attempt");
+      res.setHeader("Content-Type", "text/html");
+      res.send(renderAuthPage({
+        redirect_uri: redirectUri,
+        state: state ?? "",
+        code_challenge,
+        code_challenge_method: code_challenge_method ?? "S256",
+        client_id: client_id ?? "",
+        error: "Incorrect password. Please try again.",
+      }));
+      return;
+    }
+
+    // Generate short-lived auth code, store with PKCE challenge
+    const code = randomBytes(32).toString("hex");
+    pendingCodes.set(code, {
+      codeChallenge: decodeURIComponent(code_challenge),
+      expires: Date.now() + 5 * 60 * 1000, // 5 minutes
+    });
+
+    const dest = new URL(redirectUri);
+    dest.searchParams.set("code", code);
+    const decodedState = decodeURIComponent(state ?? "");
+    if (decodedState) dest.searchParams.set("state", decodedState);
+
+    console.log("[oauth] Password accepted, redirecting with code");
+    res.redirect(dest.toString());
+  });
+
+  // --- Token endpoint: verify code + PKCE, issue access token ---
+
+  app.post("/oauth/token", (req: Request, res: Response) => {
+    const { code, grant_type, code_verifier } = req.body as Record<string, string>;
+
+    if (grant_type !== "authorization_code") {
+      res.status(400).json({ error: "unsupported_grant_type" }); return;
+    }
+
+    const pending = pendingCodes.get(code);
+    if (!pending || Date.now() > pending.expires) {
+      pendingCodes.delete(code);
+      res.status(400).json({ error: "invalid_grant" }); return;
+    }
+
+    // Verify PKCE: SHA256(code_verifier) must equal stored code_challenge
+    const digest = createHash("sha256").update(code_verifier).digest("base64url");
+    if (digest !== pending.codeChallenge) {
+      console.warn("[oauth] PKCE verification failed");
+      res.status(400).json({ error: "invalid_grant" }); return;
+    }
+
+    pendingCodes.delete(code);
+
+    const token = randomBytes(32).toString("hex");
+    validTokens.add(token);
+    saveTokens();
+
+    console.log("[oauth] Token issued");
+    res.json({ access_token: token, token_type: "bearer" });
+  });
+
+  // --- MCP auth middleware ---
+
+  function validateToken(req: Request, res: Response, next: NextFunction): void {
+    const authHeader = req.headers["authorization"];
+    const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : undefined;
+    if (!token || !validTokens.has(token)) {
+      console.warn(`[http] Unauthorized request from ${req.ip}`);
+      const base = externalBase(req);
+      res
+        .status(401)
+        .set("WWW-Authenticate", `Bearer realm="${base}", resource_metadata="${base}/.well-known/oauth-protected-resource"`)
+        .json({ error: "Unauthorized" });
+      return;
+    }
+    next();
+  }
+
+  // --- MCP endpoints ---
+
+  app.post("/mcp", validateToken, async (req: Request, res: Response) => {
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    console.log(`[http] POST /mcp session=${sessionId ?? "none"} (active: ${transports.size})`);
+
+    if (sessionId && transports.has(sessionId)) {
+      await transports.get(sessionId)!.handleRequest(req, res, req.body);
+      return;
+    }
+    if (sessionId) {
+      console.warn(`[http] POST with stale session: ${sessionId}`);
+      res.status(404).json({ error: "Session not found" });
+      return;
+    }
+
+    console.log("[http] Creating new session");
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+    });
+    transport.onclose = () => {
       if (transport.sessionId) {
-        transports.set(transport.sessionId, transport);
-        console.log(
-          `[http] Session initialized: ${transport.sessionId} (active: ${transports.size})`,
-        );
+        console.log(`[http] Session closed: ${transport.sessionId} (active: ${transports.size - 1})`);
+        transports.delete(transport.sessionId);
       }
-    },
-  );
+    };
 
-  // GET — server-initiated SSE notifications stream
-  app.get(
-    "/:apiKey/mcp",
-    validateOrigin,
-    validateApiKey,
-    async (req: Request, res: Response) => {
-      setCorsHeaders(req, res, config);
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      console.log(`[http] GET /mcp session=${sessionId ?? "none"}`);
-      if (!sessionId || !transports.has(sessionId)) {
-        console.warn(`[http] GET with unknown session: ${sessionId ?? "none"}`);
-        res.status(400).json({ error: "Invalid or missing session ID" });
-        return;
-      }
-      const transport = transports.get(sessionId)!;
-      await transport.handleRequest(req, res);
-    },
-  );
+    const mcpServer = createServer(config);
+    await mcpServer.connect(transport);
+    await transport.handleRequest(req, res, req.body);
 
-  // DELETE — terminate session
-  app.delete(
-    "/:apiKey/mcp",
-    validateOrigin,
-    validateApiKey,
-    async (req: Request, res: Response) => {
-      setCorsHeaders(req, res, config);
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      console.log(`[http] DELETE /mcp session=${sessionId ?? "none"}`);
-      if (!sessionId || !transports.has(sessionId)) {
-        console.warn(`[http] DELETE for unknown session: ${sessionId ?? "none"}`);
-        res.status(400).json({ error: "Invalid or missing session ID" });
-        return;
-      }
-      const transport = transports.get(sessionId)!;
-      await transport.handleRequest(req, res);
-    },
-  );
+    if (transport.sessionId) {
+      transports.set(transport.sessionId, transport);
+      console.log(`[http] Session initialized: ${transport.sessionId} (active: ${transports.size})`);
+    }
+  });
+
+  app.get("/mcp", validateToken, async (req: Request, res: Response) => {
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    console.log(`[http] GET /mcp session=${sessionId ?? "none"}`);
+    if (!sessionId || !transports.has(sessionId)) {
+      console.warn(`[http] GET with unknown session: ${sessionId ?? "none"}`);
+      res.status(400).json({ error: "Invalid or missing session ID" });
+      return;
+    }
+    await transports.get(sessionId)!.handleRequest(req, res);
+  });
+
+  app.delete("/mcp", validateToken, async (req: Request, res: Response) => {
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    console.log(`[http] DELETE /mcp session=${sessionId ?? "none"}`);
+    if (!sessionId || !transports.has(sessionId)) {
+      console.warn(`[http] DELETE for unknown session: ${sessionId ?? "none"}`);
+      res.status(400).json({ error: "Invalid or missing session ID" });
+      return;
+    }
+    await transports.get(sessionId)!.handleRequest(req, res);
+  });
 
   // Health check — unauthenticated so uptime monitors work
   app.get("/health", (_req: Request, res: Response) => {
     res.json({ status: "ok" });
   });
 
-  const basePath = config.basePath || "";
   const server = app.listen(config.port, () => {
     console.log(`[server] Listening on port ${config.port}`);
-    console.log(`[server] MCP endpoint: http://localhost:${config.port}/{apiKey}/mcp`);
-    if (basePath) console.log(`[server] External base path: ${basePath}`);
-    if (config.allowedOrigins?.length) {
-      console.log(`[server] Allowed origins: ${config.allowedOrigins.join(", ")}`);
-    }
+    console.log(`[server] MCP endpoint: http://localhost:${config.port}/mcp`);
   });
 
   server.on("error", (err: NodeJS.ErrnoException) => {
@@ -210,41 +319,11 @@ function startHttpServer(config: Config): void {
   });
 
   process.on("SIGINT", async () => {
-    console.log(
-      `[server] Shutting down (SIGINT), closing ${transports.size} session(s)...`,
-    );
+    console.log(`[server] Shutting down (SIGINT), closing ${transports.size} session(s)...`);
     for (const transport of transports.values()) {
       await transport.close();
     }
     server.close();
     process.exit(0);
   });
-}
-
-function extractBearerToken(req: Request): string | undefined {
-  const auth = req.headers.authorization;
-  if (!auth) return undefined;
-  const match = auth.match(/^Bearer\s+(.+)$/i);
-  return match?.[1];
-}
-
-function setCorsHeaders(req: Request, res: Response, config: Config): void {
-  const origin = req.headers.origin;
-  if (!origin) return;
-
-  // Echo the allowed origin back, or allow any if no allowedOrigins configured
-  const allow =
-    !config.allowedOrigins?.length || config.allowedOrigins.includes(origin)
-      ? origin
-      : null;
-
-  if (allow) {
-    res.setHeader("Access-Control-Allow-Origin", allow);
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.setHeader(
-      "Access-Control-Allow-Headers",
-      "Content-Type, Authorization, Mcp-Session-Id",
-    );
-    res.setHeader("Access-Control-Allow-Credentials", "true");
-  }
 }

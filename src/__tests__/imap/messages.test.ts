@@ -26,7 +26,7 @@ const mockedWithMailbox = vi.mocked(withMailbox);
 const config: Config = {
   transport: "stdio",
   port: 0,
-  apiKey: "",
+  password: "",
   maxResults: 50,
   accounts: [
     { name: "iCloud", host: "imap.mail.me.com", port: 993, user: "adam@me.com", password: "x" },

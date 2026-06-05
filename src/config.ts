@@ -18,8 +18,7 @@ export interface ImapAccountConfig {
 export interface Config {
   transport: TransportMode;
   port: number;
-  apiKey: string;
-  basePath?: string;
+  password: string;
   maxResults: number;
   accounts: ImapAccountConfig[];
   allowedOrigins?: string[];
@@ -70,23 +69,15 @@ function applyDefaults(config: Partial<Config>): Config {
     if (typeof config.port !== "number" || config.port <= 0) {
       throw new Error("Config must have a valid port number for HTTP mode");
     }
-    if (typeof config.apiKey !== "string" || config.apiKey.length === 0) {
-      throw new Error("Config must have a non-empty apiKey for HTTP mode");
-    }
-
-    if (config.basePath) {
-      let bp = config.basePath;
-      if (!bp.startsWith("/")) bp = "/" + bp;
-      if (bp.endsWith("/")) bp = bp.slice(0, -1);
-      config.basePath = bp;
+    if (typeof config.password !== "string" || config.password.length === 0) {
+      throw new Error("Config must have a non-empty password for HTTP mode");
     }
   }
 
   return {
     transport,
     port: config.port || 0,
-    apiKey: config.apiKey || "",
-    basePath: config.basePath,
+    password: config.password || "",
     maxResults: config.maxResults || 50,
     accounts: config.accounts || [],
     allowedOrigins: config.allowedOrigins,
