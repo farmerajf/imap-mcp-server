@@ -7,8 +7,12 @@ MCP server providing programmatic access to any IMAP email account.
 ```bash
 npm install
 npm run build    # tsc → dist/
-npm start        # node dist/index.js
-npm run dev      # tsc --watch
+npm start        # tsc, then node --watch dist/index.js — auto-restarts whenever
+                 # dist/ changes (e.g. from a separate `npm run build`), so a
+                 # supervisor (launchd/Service Manager) only needs to launch it
+                 # once and never has to notice/restart it itself
+npm run dev      # tsc --watch (compile-on-save only, no restart — use with
+                 # `npm start` running separately for full auto-restart)
 ```
 
 ## Transport modes
