@@ -5,6 +5,7 @@ import {
   matchesQuery,
   truncate,
   stripHtml,
+  htmlToText,
 } from "../utils.js";
 
 describe("stripMessageIdBrackets", () => {
@@ -121,5 +122,40 @@ describe("stripHtml", () => {
 
   it("returns empty string for empty input", () => {
     expect(stripHtml("")).toBe("");
+  });
+});
+
+describe("htmlToText", () => {
+  it("preserves paragraph breaks instead of collapsing to one line", () => {
+    expect(htmlToText("<p>Para one</p><p>Para two</p>")).toBe("Para one\nPara two");
+  });
+
+  it("converts <br> to newlines", () => {
+    expect(htmlToText("Line one<br>Line two")).toBe("Line one\nLine two");
+  });
+
+  it("drops <style> and <script> contents, not just the tags", () => {
+    expect(htmlToText("<style>.a{color:red}</style><p>Visible text</p>")).toBe("Visible text");
+    expect(htmlToText("<script>alert(1)</script><p>Visible text</p>")).toBe("Visible text");
+  });
+
+  it("renders links as 'text (url)' so the destination survives", () => {
+    expect(htmlToText('<a href="https://example.com">Click here</a>')).toBe(
+      "Click here (https://example.com)",
+    );
+  });
+
+  it("uses the bare URL when link text duplicates the href", () => {
+    expect(htmlToText('<a href="https://example.com">https://example.com</a>')).toBe(
+      "https://example.com",
+    );
+  });
+
+  it("decodes HTML entities", () => {
+    expect(htmlToText("Ben &amp; Jerry&#39;s")).toBe("Ben & Jerry's");
+  });
+
+  it("collapses runs of 3+ newlines down to a single blank line", () => {
+    expect(htmlToText("<p>A</p>\n\n\n\n<p>B</p>")).toBe("A\n\nB");
   });
 });

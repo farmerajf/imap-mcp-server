@@ -1,14 +1,114 @@
-import { simpleParser, type AddressObject } from "mailparser";
-import type { Config } from "../config.js";
+import type { ImapFlow } from "imapflow";
+import type { Config, ImapAccountConfig } from "../config.js";
 import { findAccount } from "../config.js";
 import type { JXAResult, MessageSummary, MessageDetail, Attachment } from "../types.js";
-import { buildMailDeepLink, stripMessageIdBrackets, stripHtml } from "../utils.js";
+import { buildMailDeepLink, stripMessageIdBrackets, stripHtml, htmlToText, truncate } from "../utils.js";
 import {
   withClient,
   withMailbox,
   encodeMessageRef,
   decodeMessageRef,
+  closeClient,
 } from "./client.js";
+
+// Cap how much of a single text body part we pull over the wire. Plenty for
+// any human-written email — this exists so a message with a huge inline
+// image/attachment can't turn a text-part download into a multi-minute pull.
+const MAX_BODY_PART_BYTES = 500_000;
+
+// Cap the readable text we hand back. HTML marketing/booking emails can
+// decode to 100k+ characters of body copy — far more than needed to
+// understand the email, and enough on its own to blow a client's response
+// budget (see 2026-07-04 investigation).
+const MAX_RETURNED_BODY_CHARS = 20_000;
+
+// get_message has no way to cancel an in-flight IMAP command, so if the
+// connection has gone stale we bound how long we wait and force-drop the
+// socket afterward — otherwise the next request would queue behind the same
+// stuck command forever (see mailbox-lock deadlock investigated 2026-07-04).
+const GET_MESSAGE_TIMEOUT_MS = 25_000;
+
+async function withGetMessageTimeout<T>(
+  promise: Promise<T>,
+  account: ImapAccountConfig,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      closeClient(account);
+      reject(new Error("Timed out reading message — the mailbox connection was reset, please retry"));
+    }, GET_MESSAGE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+interface BodyStructureNode {
+  part: string;
+  type?: string;
+  disposition?: string;
+  size?: number;
+  parameters?: Record<string, string>;
+  dispositionParameters?: Record<string, string>;
+  childNodes?: BodyStructureNode[];
+}
+
+interface CollectedBodyParts {
+  plainPart?: string;
+  htmlPart?: string;
+  attachments: Attachment[];
+}
+
+/**
+ * Walk BODYSTRUCTURE to find the plain/html body parts and attachment
+ * metadata, without downloading anything. Lets getMessage fetch only the
+ * text part(s) it actually needs instead of the whole raw message.
+ */
+function collectBodyParts(node: BodyStructureNode | undefined, acc: CollectedBodyParts): void {
+  if (!node) return;
+  if (node.childNodes?.length) {
+    for (const child of node.childNodes) collectBodyParts(child, acc);
+    return;
+  }
+
+  const type = (node.type ?? "").toLowerCase();
+  const disposition = (node.disposition ?? "").toLowerCase();
+  const filename = node.dispositionParameters?.filename ?? node.parameters?.name;
+  const isBodyText = (type === "text/plain" || type === "text/html") && disposition !== "attachment" && !filename;
+
+  if (isBodyText && type === "text/plain" && !acc.plainPart) {
+    acc.plainPart = node.part;
+  } else if (isBodyText && type === "text/html" && !acc.htmlPart) {
+    acc.htmlPart = node.part;
+  } else if (disposition === "attachment" || filename) {
+    acc.attachments.push({
+      name: filename ?? type ?? "attachment",
+      size: node.size ?? 0,
+      mimeType: type || "application/octet-stream",
+    });
+  }
+}
+
+async function downloadTextPart(client: ImapFlow, uid: number, part: string): Promise<string> {
+  const { content } = await client.download(String(uid), part, {
+    uid: true,
+    maxBytes: MAX_BODY_PART_BYTES,
+  });
+  if (!content) return "";
+  const chunks: Buffer[] = [];
+  for await (const chunk of content as AsyncIterable<Buffer>) chunks.push(chunk);
+  return Buffer.concat(chunks).toString("utf-8");
+}
+
+function envelopeAddressList(addrs: unknown): string[] {
+  if (!Array.isArray(addrs)) return [];
+  return (addrs as Array<Record<string, string>>)
+    .map((a) => a.address)
+    .filter((a): a is string => Boolean(a));
+}
 
 /**
  * Build a nested binary OR criteria for IMAP TEXT search across multiple words.
@@ -27,20 +127,11 @@ function buildOrTextCriteria(words: string[]): Record<string, unknown> {
 function hasAttachmentParts(bodyStructure: unknown): boolean {
   if (!bodyStructure || typeof bodyStructure !== "object") return false;
   const bs = bodyStructure as Record<string, unknown>;
-  if (bs.disposition && typeof bs.disposition === "object") {
-    const disp = bs.disposition as Record<string, string>;
-    if (disp.value?.toLowerCase() === "attachment") return true;
-  }
+  if (typeof bs.disposition === "string" && bs.disposition.toLowerCase() === "attachment") return true;
   if (Array.isArray(bs.childNodes)) {
     return bs.childNodes.some((child) => hasAttachmentParts(child));
   }
   return false;
-}
-
-function addressList(obj: AddressObject | AddressObject[] | undefined): string[] {
-  if (!obj) return [];
-  const items = Array.isArray(obj) ? obj : [obj];
-  return items.flatMap((ao) => ao.value.map((e) => e.address).filter(Boolean) as string[]);
 }
 
 /**
@@ -171,60 +262,57 @@ export async function getMessage(
 
     const account = findAccount(config, ref.account);
 
-    return withMailbox(account, ref.mailbox, async (client) => {
-      let msgData: Record<string, unknown> | null = null;
-      let sourceBuffer: Buffer | null = null;
+    return await withGetMessageTimeout(
+      withMailbox(account, ref.mailbox, async (client) => {
+        let msgData: Record<string, unknown> | null = null;
 
-      for await (const msg of client.fetch(
-        String(ref.uid),
-        { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, source: true },
-        { uid: true },
-      )) {
-        msgData = msg as unknown as Record<string, unknown>;
-        sourceBuffer = msg.source as Buffer | null;
-      }
-
-      if (!msgData) return { success: false, error: "Message not found" };
-
-      const summary = formatSummary(msgData, ref.mailbox, account.name);
-
-      let body = "";
-      let htmlBody: string | undefined;
-      const attachments: Attachment[] = [];
-      const recipients = { to: [] as string[], cc: [] as string[], bcc: [] as string[] };
-
-      if (sourceBuffer) {
-        const parsed = await simpleParser(sourceBuffer);
-        body = parsed.text ?? "";
-        htmlBody = parsed.html || undefined;
-
-        recipients.to = addressList(parsed.to);
-        recipients.cc = addressList(parsed.cc);
-        recipients.bcc = addressList(parsed.bcc);
-
-        for (const att of parsed.attachments ?? []) {
-          if (att.contentDisposition === "attachment" || att.filename) {
-            attachments.push({
-              name: att.filename ?? "attachment",
-              size: att.size ?? 0,
-              mimeType: att.contentType ?? "application/octet-stream",
-            });
-          }
+        for await (const msg of client.fetch(
+          String(ref.uid),
+          { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true },
+          { uid: true },
+        )) {
+          msgData = msg as unknown as Record<string, unknown>;
         }
-      }
 
-      const detail: MessageDetail = {
-        ...summary,
-        body,
-        htmlBody,
-        previewText: body.slice(0, 200),
-        hasAttachments: attachments.length > 0 || summary.hasAttachments,
-        recipients,
-        attachments,
-      };
+        if (!msgData) return { success: false, error: "Message not found" };
 
-      return { success: true, data: detail };
-    });
+        const summary = formatSummary(msgData, ref.mailbox, account.name);
+        const envelope = (msgData.envelope as Record<string, unknown>) ?? {};
+
+        // Fetch only the text part(s) we need to read the email — never the
+        // whole raw message — so large attachments/inline images (the thing
+        // that was making this call hang) are never pulled over the wire.
+        const bodyParts: CollectedBodyParts = { attachments: [] };
+        collectBodyParts(msgData.bodyStructure as BodyStructureNode, bodyParts);
+
+        const [plainBody, htmlBody] = await Promise.all([
+          bodyParts.plainPart ? downloadTextPart(client, ref.uid, bodyParts.plainPart) : Promise.resolve(""),
+          bodyParts.htmlPart ? downloadTextPart(client, ref.uid, bodyParts.htmlPart) : Promise.resolve(""),
+        ]);
+        // Prefer the real plain-text part, but only if it looks like actual
+        // content — some multipart/alternative emails ship a stub plain part
+        // ("view this in your browser") and put everything that matters in HTML.
+        const readableBody =
+          plainBody.trim().length > 40 ? plainBody : htmlBody ? htmlToText(htmlBody) : plainBody;
+        const body = truncate(readableBody.trim(), MAX_RETURNED_BODY_CHARS);
+
+        const detail: MessageDetail = {
+          ...summary,
+          body,
+          previewText: stripHtml(body).slice(0, 200),
+          hasAttachments: bodyParts.attachments.length > 0,
+          recipients: {
+            to: envelopeAddressList(envelope.to),
+            cc: envelopeAddressList(envelope.cc),
+            bcc: envelopeAddressList(envelope.bcc),
+          },
+          attachments: bodyParts.attachments,
+        };
+
+        return { success: true, data: detail };
+      }),
+      account,
+    );
   } catch (e: unknown) {
     return { success: false, error: String(e) };
   }

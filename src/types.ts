@@ -41,7 +41,6 @@ export interface MessageDetail extends MessageSummary {
     bcc: string[];
   };
   body: string;
-  htmlBody?: string;
   attachments: Attachment[];
   headers?: Record<string, string>;
 }
