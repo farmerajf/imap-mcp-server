@@ -39,6 +39,20 @@ describe("loadConfig — stdio mode (--stdio flag)", () => {
     });
   });
 
+  // Regression: Archive used to be excluded from cross-mailbox search by
+  // default, alongside true junk/trash mailboxes. For accounts that archive
+  // handled mail (rather than deleting it), that silently hid most results —
+  // confirmed against a real account where 7/8 sampled messages lived only
+  // in Archive. Only genuinely-skippable mailboxes should default-exclude.
+  it("does not exclude Archive from search by default", () => {
+    mockedExists.mockReturnValue(false);
+    withStdioFlag(() => {
+      const cfg = loadConfig();
+      expect(cfg.excludeSearchMailboxes).not.toContain("Archive");
+      expect(cfg.excludeSearchMailboxes).toEqual(["Junk", "Deleted Messages", "Trash", "Spam"]);
+    });
+  });
+
   it("merges config file accounts", () => {
     mockedExists.mockReturnValue(true);
     mockedRead.mockReturnValue(

@@ -241,6 +241,44 @@ describe("buildOrTextCriteria (regression: multi-word OR semantics)", () => {
   });
 });
 
+// ── Cross-mailbox result collection (regression: mailbox starvation) ───────
+//
+// searchMessages used to break out of the mailbox loop once total collected
+// results reached collectTarget, and slice each mailbox's UIDs against the
+// *shrinking remainder*. On a real account, "Sent Messages" is enumerated
+// before "Archive" by client.list() and alone held enough matches to hit
+// the target — so Archive, which held the actual message being searched
+// for, was never even queried. The fix: every mailbox contributes up to a
+// fixed collectTarget-sized pool (not a shrinking remainder), and the final
+// cross-mailbox sort+slice picks the true top N.
+
+describe("cross-mailbox result collection (regression: mailbox starvation)", () => {
+  function takeForMailbox(uids: number[], collectTarget: number): number[] {
+    return [...uids].sort((a, b) => b - a).slice(0, collectTarget);
+  }
+
+  it("gives every matching mailbox a full-sized candidate pool, not a shrinking remainder", () => {
+    const collectTarget = 11; // offset 0 + limit 10 + 1
+    const sentMessagesUids = Array.from({ length: 12 }, (_, i) => 1000 + i);
+    const archiveUids = Array.from({ length: 23 }, (_, i) => 2000 + i);
+
+    // Enumeration order: Sent Messages first, then Archive (as on iCloud).
+    const sentTake = takeForMailbox(sentMessagesUids, collectTarget);
+    const archiveTake = takeForMailbox(archiveUids, collectTarget);
+
+    expect(sentTake).toHaveLength(collectTarget);
+    // Previously this would have been 0 — Sent Messages alone hit the old
+    // shrinking-remainder target before Archive was ever scanned.
+    expect(archiveTake).toHaveLength(collectTarget);
+  });
+
+  it("still bounds the pool per mailbox rather than fetching everything", () => {
+    const collectTarget = 11;
+    const hugeMailboxUids = Array.from({ length: 5000 }, (_, i) => i);
+    expect(takeForMailbox(hugeMailboxUids, collectTarget)).toHaveLength(collectTarget);
+  });
+});
+
 // ── Helpers that mirror the private logic in messages.ts ───────────────────
 
 function filterQueryTokens(query: string): string[] {

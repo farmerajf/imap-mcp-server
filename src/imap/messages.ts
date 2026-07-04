@@ -361,9 +361,17 @@ export async function searchMessages(
 
     const allMessages: MessageSummary[] = [];
 
+    // Every non-excluded mailbox is scanned — we used to bail out of this
+    // loop once allMessages.length reached collectTarget, but that made
+    // results depend on client.list()'s enumeration order: a mailbox with
+    // many matches (e.g. Sent Messages, which iCloud lists before Archive)
+    // could satisfy the quota on its own and starve out every mailbox
+    // enumerated after it, even ones holding the actual message the caller
+    // wanted (confirmed on a real account: Archive was never even searched
+    // once Sent Messages alone hit the target). Each mailbox instead
+    // contributes its own bounded pool of newest-by-UID candidates (below),
+    // and the final sort+slice across all of them picks the true top N.
     for (const account of accounts) {
-      if (allMessages.length >= collectTarget) break;
-
       await withClient(account, async (client) => {
         const excludeSet = new Set(
           (config.excludeSearchMailboxes ?? []).map((m) => m.toLowerCase()),
@@ -377,8 +385,6 @@ export async function searchMessages(
             );
 
         for (const mb of mbList) {
-          if (allMessages.length >= collectTarget) break;
-
           try {
             await withMailbox(account, mb.path, async (client) => {
               // Build base IMAP criteria (all ANDed by IMAP protocol)
@@ -428,9 +434,12 @@ export async function searchMessages(
 
               if (uids.length === 0) return;
 
-              // Sort by UID (proxy for date) and take enough to fill our collect target
+              // Sort by UID (proxy for date) and cap the pool this mailbox
+              // contributes — bounded per-mailbox rather than a shrinking
+              // global remainder, so every matching mailbox gets a fair shot
+              // at contributing to the final cross-mailbox ranking below.
               uids.sort((a, b) => (sortAsc ? a - b : b - a));
-              const take = uids.slice(0, collectTarget - allMessages.length);
+              const take = uids.slice(0, collectTarget);
 
               for await (const msg of client.fetch(
                 take as unknown as string,

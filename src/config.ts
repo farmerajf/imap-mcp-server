@@ -25,8 +25,16 @@ export interface Config {
    * Mailboxes to skip when running cross-mailbox searches (no mailbox filter).
    * FROM/DATE/FLAG criteria are server-indexed and fast regardless; TEXT/BODY
    * criteria trigger a full per-message scan on iCloud which makes large or
-   * rarely-used mailboxes (Junk, Trash, etc.) disproportionately slow.
-   * Defaults to ["Junk", "Deleted Messages", "Trash", "Spam", "Archive"].
+   * rarely-used mailboxes disproportionately slow.
+   *
+   * Does NOT default to excluding "Archive" — investigation on 2026-07-04
+   * found that most real mail (property/rent history, support threads, order
+   * confirmations) ends up there once handled, so treating it like Junk/Trash
+   * made every mailbox-less search silently miss it. Confirmed via direct
+   * IMAP SEARCH: 7 of 8 sampled messages lived only in Archive (plus a Sent
+   * Messages reply) and were invisible to search/subject/from lookups with
+   * the old default.
+   * Defaults to ["Junk", "Deleted Messages", "Trash", "Spam"].
    */
   excludeSearchMailboxes?: string[];
 }
@@ -84,7 +92,6 @@ function applyDefaults(config: Partial<Config>): Config {
       "Deleted Messages",
       "Trash",
       "Spam",
-      "Archive",
     ],
   };
 }
