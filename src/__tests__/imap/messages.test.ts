@@ -279,6 +279,80 @@ describe("cross-mailbox result collection (regression: mailbox starvation)", () 
   });
 });
 
+// ── collectBodyParts (regression: single-part messages had no body) ───────
+//
+// A message with no multipart wrapper — a plain text/plain reply typed
+// directly in Mail.app, the single most common message shape — has no
+// childNodes, and ImapFlow leaves `part` undefined on it (part numbers only
+// exist for real multipart children). Treating that as "no part found"
+// silently produced an empty body for any such message. Confirmed against
+// a real Sent Messages reply to Jane whose BODYSTRUCTURE was exactly
+// `{ type: "text/plain", parameters: {...}, encoding: "quoted-printable",
+// size: 4221 }` — no `part`, no `childNodes` at all.
+
+interface TestBodyStructureNode {
+  part?: string;
+  type?: string;
+  disposition?: string;
+  size?: number;
+  parameters?: Record<string, string>;
+  dispositionParameters?: Record<string, string>;
+  childNodes?: TestBodyStructureNode[];
+}
+
+interface TestCollectedBodyParts {
+  plainPart?: string;
+  htmlPart?: string;
+}
+
+function collectBodyParts(node: TestBodyStructureNode | undefined, acc: TestCollectedBodyParts): void {
+  if (!node) return;
+  if (node.childNodes?.length) {
+    for (const child of node.childNodes) collectBodyParts(child, acc);
+    return;
+  }
+  const type = (node.type ?? "").toLowerCase();
+  const disposition = (node.disposition ?? "").toLowerCase();
+  const filename = node.dispositionParameters?.filename ?? node.parameters?.name;
+  const isBodyText = (type === "text/plain" || type === "text/html") && disposition !== "attachment" && !filename;
+  const part = node.part ?? "1";
+  if (isBodyText && type === "text/plain" && !acc.plainPart) acc.plainPart = part;
+  else if (isBodyText && type === "text/html" && !acc.htmlPart) acc.htmlPart = part;
+}
+
+describe("collectBodyParts (regression: single-part messages had no body)", () => {
+  it("defaults to part '1' for a single-part text/plain message with no childNodes", () => {
+    const acc: TestCollectedBodyParts = {};
+    collectBodyParts(
+      { type: "text/plain", parameters: { charset: "utf-8" }, size: 4221 },
+      acc,
+    );
+    expect(acc.plainPart).toBe("1");
+  });
+
+  it("defaults to part '1' for a single-part text/html message", () => {
+    const acc: TestCollectedBodyParts = {};
+    collectBodyParts({ type: "text/html", parameters: { charset: "utf-8" } }, acc);
+    expect(acc.htmlPart).toBe("1");
+  });
+
+  it("still uses the real numbered part for multipart children", () => {
+    const acc: TestCollectedBodyParts = {};
+    collectBodyParts(
+      {
+        type: "multipart/alternative",
+        childNodes: [
+          { part: "1", type: "text/plain" },
+          { part: "2", type: "text/html" },
+        ],
+      },
+      acc,
+    );
+    expect(acc.plainPart).toBe("1");
+    expect(acc.htmlPart).toBe("2");
+  });
+});
+
 // ── Helpers that mirror the private logic in messages.ts ───────────────────
 
 function filterQueryTokens(query: string): string[] {

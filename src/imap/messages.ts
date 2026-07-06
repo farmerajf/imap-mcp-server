@@ -79,10 +79,20 @@ function collectBodyParts(node: BodyStructureNode | undefined, acc: CollectedBod
   const filename = node.dispositionParameters?.filename ?? node.parameters?.name;
   const isBodyText = (type === "text/plain" || type === "text/html") && disposition !== "attachment" && !filename;
 
+  // ImapFlow only assigns a numbered `part` (e.g. "1", "2.1") to children of
+  // an actual multipart structure. A message with no multipart wrapper at
+  // all — a plain single-part text/plain reply, the common case for mail
+  // typed directly in Mail.app — has no childNodes and no `part` on its one
+  // node either, since IMAP part numbering doesn't apply to it. Treating
+  // that as "no body part found" silently produced an empty body for any
+  // such message; "1" is the implicit part id ImapFlow's own download()
+  // already expects (and internally maps to "TEXT") for this exact case.
+  const part = node.part ?? "1";
+
   if (isBodyText && type === "text/plain" && !acc.plainPart) {
-    acc.plainPart = node.part;
+    acc.plainPart = part;
   } else if (isBodyText && type === "text/html" && !acc.htmlPart) {
-    acc.htmlPart = node.part;
+    acc.htmlPart = part;
   } else if (disposition === "attachment" || filename) {
     acc.attachments.push({
       name: filename ?? type ?? "attachment",
