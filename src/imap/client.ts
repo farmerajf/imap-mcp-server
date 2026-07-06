@@ -4,13 +4,27 @@ import type { ImapAccountConfig } from "../config.js";
 const clients = new Map<string, ImapFlow>();
 
 function createClient(account: ImapAccountConfig): ImapFlow {
-  return new ImapFlow({
+  const client = new ImapFlow({
     host: account.host,
     port: account.port,
     secure: account.secure ?? true,
     auth: { user: account.user, pass: account.password },
     logger: false,
   });
+
+  // ImapFlow emits 'error' for connection-level failures (idle TLS socket
+  // timeouts, resets, etc.) that happen outside of any in-flight command —
+  // EventEmitter's default behavior for an 'error' event with no listener is
+  // to throw, which crashes the entire process (confirmed live: a single
+  // idle-socket ETIMEDOUT took down the whole server, killing every active
+  // session). ImapFlow already marks itself unusable and closes the socket
+  // before emitting, so getClient()'s `usable` check transparently reconnects
+  // on the next call — this listener only needs to stop the crash.
+  client.on("error", (err: Error) => {
+    console.error(`[imap] connection error on account "${account.name}":`, err.message ?? err);
+  });
+
+  return client;
 }
 
 export function getClient(account: ImapAccountConfig): ImapFlow {
