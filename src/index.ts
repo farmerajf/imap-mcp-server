@@ -7,6 +7,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig, type Config } from "./config.js";
 import { createServer } from "./server.js";
+import { SessionStore } from "./sessions.js";
 
 const config = loadConfig(process.env.CONFIG_PATH);
 console.log(`[server] Config loaded (transport: ${config.transport})`);
@@ -25,7 +26,8 @@ async function startStdioServer(config: Config): Promise<void> {
 }
 
 function startHttpServer(config: Config): void {
-  const transports = new Map<string, StreamableHTTPServerTransport>();
+  const sessions = new SessionStore();
+  sessions.start();
 
   // --- Token store (persisted to disk so restarts don't force re-auth) ---
   const TOKENS_FILE = "./tokens.json";
@@ -244,10 +246,10 @@ function startHttpServer(config: Config): void {
 
   app.post("/mcp", validateToken, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    console.log(`[http] POST /mcp session=${sessionId ?? "none"} (active: ${transports.size})`);
+    console.log(`[http] POST /mcp session=${sessionId ?? "none"} (active: ${sessions.size})`);
 
-    if (sessionId && transports.has(sessionId)) {
-      await transports.get(sessionId)!.handleRequest(req, res, req.body);
+    if (sessionId && sessions.has(sessionId)) {
+      await sessions.handle(sessionId, req, res, req.body);
       return;
     }
     if (sessionId) {
@@ -262,8 +264,8 @@ function startHttpServer(config: Config): void {
     });
     transport.onclose = () => {
       if (transport.sessionId) {
-        console.log(`[http] Session closed: ${transport.sessionId} (active: ${transports.size - 1})`);
-        transports.delete(transport.sessionId);
+        sessions.remove(transport.sessionId);
+        console.log(`[http] Session closed: ${transport.sessionId} (active: ${sessions.size})`);
       }
     };
 
@@ -272,31 +274,34 @@ function startHttpServer(config: Config): void {
     await transport.handleRequest(req, res, req.body);
 
     if (transport.sessionId) {
-      transports.set(transport.sessionId, transport);
-      console.log(`[http] Session initialized: ${transport.sessionId} (active: ${transports.size})`);
+      sessions.add(transport.sessionId, transport, mcpServer);
+      console.log(`[http] Session initialized: ${transport.sessionId} (active: ${sessions.size})`);
+    } else {
+      // Not an initialize request, so no session was created: release it now.
+      await mcpServer.close();
     }
   });
 
   app.get("/mcp", validateToken, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     console.log(`[http] GET /mcp session=${sessionId ?? "none"}`);
-    if (!sessionId || !transports.has(sessionId)) {
+    if (!sessionId || !sessions.has(sessionId)) {
       console.warn(`[http] GET with unknown session: ${sessionId ?? "none"}`);
       res.status(400).json({ error: "Invalid or missing session ID" });
       return;
     }
-    await transports.get(sessionId)!.handleRequest(req, res);
+    await sessions.handle(sessionId, req, res);
   });
 
   app.delete("/mcp", validateToken, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     console.log(`[http] DELETE /mcp session=${sessionId ?? "none"}`);
-    if (!sessionId || !transports.has(sessionId)) {
+    if (!sessionId || !sessions.has(sessionId)) {
       console.warn(`[http] DELETE for unknown session: ${sessionId ?? "none"}`);
       res.status(400).json({ error: "Invalid or missing session ID" });
       return;
     }
-    await transports.get(sessionId)!.handleRequest(req, res);
+    await sessions.handle(sessionId, req, res);
   });
 
   // Favicon — Lucide-style lightning bolt on indigo background
@@ -336,10 +341,8 @@ function startHttpServer(config: Config): void {
   });
 
   process.on("SIGINT", async () => {
-    console.log(`[server] Shutting down (SIGINT), closing ${transports.size} session(s)...`);
-    for (const transport of transports.values()) {
-      await transport.close();
-    }
+    console.log(`[server] Shutting down (SIGINT), closing ${sessions.size} session(s)...`);
+    await sessions.closeAll();
     server.close();
     process.exit(0);
   });

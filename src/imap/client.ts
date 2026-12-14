@@ -2,6 +2,9 @@ import { ImapFlow } from "imapflow";
 import type { ImapAccountConfig } from "../config.js";
 
 const clients = new Map<string, ImapFlow>();
+// In-flight connect() per account, so concurrent callers share one connection
+// instead of each replacing the cached client and orphaning the others' sockets.
+const connecting = new Map<string, Promise<void>>();
 
 function createClient(account: ImapAccountConfig): ImapFlow {
   const client = new ImapFlow({
@@ -29,9 +32,17 @@ function createClient(account: ImapAccountConfig): ImapFlow {
 
 export function getClient(account: ImapAccountConfig): ImapFlow {
   const existing = clients.get(account.name);
-  if (existing?.usable) return existing;
+  if (existing && (existing.usable || connecting.has(account.name))) return existing;
 
-  // ImapFlow instances cannot be reconnected once closed — create a fresh one
+  // ImapFlow instances cannot be reconnected once closed — create a fresh one,
+  // making sure the one it replaces has released its socket.
+  if (existing) {
+    try {
+      existing.close();
+    } catch {
+      // already closed/dead
+    }
+  }
   const client = createClient(account);
   clients.set(account.name, client);
   return client;
@@ -58,7 +69,12 @@ export async function withClient<T>(
 ): Promise<T> {
   const client = getClient(account);
   if (!client.usable) {
-    await client.connect();
+    let pending = connecting.get(account.name);
+    if (!pending) {
+      pending = client.connect().finally(() => connecting.delete(account.name));
+      connecting.set(account.name, pending);
+    }
+    await pending;
   }
   return fn(client);
 }
