@@ -22,11 +22,13 @@ Configured via `config.json` (or `CONFIG_PATH` env var) or CLI args (`--stdio`).
 - **stdio** (default): For Claude Desktop and local use
 - **http**: HTTP server with Streamable HTTP transport for remote access (Claude Web, iOS, etc.)
 
-HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the URL path: `POST /:apiKey/mcp`. Optional `basePath` for reverse proxy support (e.g. Tailscale Funnel). Optional `allowedOrigins` to restrict to specific browser origins (e.g. `["https://claude.ai"]`).
+HTTP mode requires `port` and `password` in config.json, and listens on `host` (default `127.0.0.1`, behind a tunnel or reverse proxy that provides HTTPS). Clients authenticate with OAuth (authorization code + PKCE, password sign-in page) and call `POST /mcp` with a bearer token.
 
 ## Architecture
 
-- **Entry point**: `src/index.ts` — transport selection (stdio vs HTTP/Express)
+- **Entry point**: `src/index.ts` — transport selection and startup
+- **HTTP app**: `src/http.ts` — Express app: security headers, `/mcp` routes, error handling
+- **OAuth**: `src/oauth.ts` — sign-in flow and token check; `src/tokens.ts` — hashed token storage; `src/login-limiter.ts` — password guessing limits
 - **Config**: `src/config.ts` — loads config.json, validates per transport mode
 - **Server**: `src/server.ts` — registers all MCP tools with Zod schemas
 - **IMAP layer**: `src/imap/` — direct IMAP via imapflow, no Mail.app required
@@ -36,6 +38,8 @@ HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the 
   - `messages.ts` — list, get, search, move, mark, delete
   - `compose.ts` — create_draft, reply_to_message, forward_message (APPEND to Drafts)
   - `attachments.ts` — download attachments
+  - `save-file.ts` — confines saved files to `attachmentsDirectory`
+  - `parse.ts` — `parseMessage`, the only place that should call mailparser
 - **Types**: `src/types.ts`
 - **Utils**: `src/utils.ts` — deep link builder, text helpers, query utilities
 
@@ -45,6 +49,9 @@ HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the 
 - Message IDs are opaque base64url-encoded refs (`account + mailbox + uid`) so callers never need to pass account/mailbox separately to move/mark/delete/reply/forward
 - All compose tools create drafts only (IMAP APPEND) — user sends from Mail.app
 - Search uses server-side IMAP criteria (FROM/DATE/FLAG are indexed and fast; TEXT is full-scan)
+- Email content is hostile input: parse raw messages with `parseMessage`, not `simpleParser`; use linear-time HTML handling (no regexes that can backtrack); pass sender-chosen names through `safeFilename`
+- Only `isAllowedRedirectUri` addresses may receive an OAuth code. Loosening it lets a phishing link steal mailbox access
+- Dependencies are pinned to exact versions, and `.npmrc` turns off install scripts
 - Default search range: last 30 days (pass `all_time: true` to override)
 
 ## Configuration
@@ -53,11 +60,12 @@ HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the 
 
 ```json
 {
-  "transport": "stdio",
   "port": 3032,
-  "apiKey": "your-secret-key",
-  "basePath": "/imap-mcp",
-  "allowedOrigins": ["https://claude.ai"],
+  "host": "127.0.0.1",
+  "password": "a-long-random-password",
+  "publicUrl": "https://imap-mcp.example.com",
+  "allowedRedirectUris": [],
+  "attachmentsDirectory": "~/Downloads",
   "excludeSearchMailboxes": ["Junk", "Deleted Messages", "Trash", "Spam", "Archive"],
   "accounts": [
     {

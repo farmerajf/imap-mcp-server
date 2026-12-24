@@ -6,6 +6,8 @@ vi.mock("fs", () => ({
 }));
 
 import { existsSync, readFileSync } from "fs";
+import { homedir } from "os";
+import { join } from "path";
 import { loadConfig } from "../config.js";
 
 const mockedExists = vi.mocked(existsSync);
@@ -93,5 +95,25 @@ describe("loadConfig — http mode (no --stdio flag)", () => {
     expect(cfg.transport).toBe("http");
     expect(cfg.port).toBe(3031);
     expect(cfg.password).toBe("secret");
+  });
+
+  const load = (extra: object) => {
+    mockedExists.mockReturnValue(true);
+    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, password: "secret", ...extra }));
+    return loadConfig();
+  };
+
+  it("listens on this machine only unless told otherwise", () => {
+    expect(load({}).host).toBe("127.0.0.1");
+    expect(load({ host: "0.0.0.0" }).host).toBe("0.0.0.0");
+  });
+
+  it("confines attachments to ~/Downloads by default", () => {
+    expect(load({}).attachmentsDirectory).toBe(join(homedir(), "Downloads"));
+    expect(load({ attachmentsDirectory: "~/Mail" }).attachmentsDirectory).toBe(join(homedir(), "Mail"));
+  });
+
+  it("rejects a publicUrl that isn't a URL", () => {
+    expect(() => load({ publicUrl: "imap.example.com" })).toThrow("publicUrl");
   });
 });

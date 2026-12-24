@@ -6,11 +6,18 @@ const clients = new Map<string, ImapFlow>();
 // instead of each replacing the cached client and orphaning the others' sockets.
 const connecting = new Map<string, Promise<void>>();
 
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "::1"];
+
 function createClient(account: ImapAccountConfig): ImapFlow {
+  const secure = account.secure ?? true;
   const client = new ImapFlow({
     host: account.host,
     port: account.port,
-    secure: account.secure ?? true,
+    secure,
+    // By default ImapFlow carries on in plaintext if STARTTLS isn't offered,
+    // so anyone on the network path could strip it and read the password.
+    // Local bridges are exempt: that traffic never leaves this machine.
+    ...(!secure && !LOOPBACK_HOSTS.includes(account.host) ? { doSTARTTLS: true } : {}),
     auth: { user: account.user, pass: account.password },
     logger: false,
   });
@@ -114,7 +121,8 @@ export function decodeMessageRef(
 ): { account: string; mailbox: string; uid: number } | null {
   try {
     const parsed = JSON.parse(Buffer.from(id, "base64url").toString());
-    if (!parsed.a || !parsed.m || typeof parsed.u !== "number") return null;
+    if (typeof parsed.a !== "string" || typeof parsed.m !== "string") return null;
+    if (!parsed.a || !parsed.m || !Number.isSafeInteger(parsed.u) || parsed.u < 1) return null;
     return { account: parsed.a, mailbox: parsed.m, uid: parsed.u };
   } catch {
     return null;

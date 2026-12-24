@@ -59,6 +59,7 @@ export async function getMailboxSummary(
               messages: true,
               unseen: true,
             });
+            if (!status) throw new Error(`No status for ${mb.path}`);
             return {
               name: mb.path,
               unreadCount: status.unseen ?? 0,
