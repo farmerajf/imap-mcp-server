@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterAll, describe, it, expect, vi, beforeEach } from "vitest";
 import { simpleParser } from "mailparser";
 import type { Config } from "../../config.js";
 
@@ -45,7 +45,13 @@ const imap = {
 };
 let selected = "";
 
+// The hourly send limit is process-wide, so start each test in a fresh hour
+let now = Date.parse("2026-01-01T00:00:00Z");
+vi.useFakeTimers({ toFake: ["Date"] });
+afterAll(() => vi.useRealTimers());
+
 beforeEach(() => {
+  vi.setSystemTime((now += 3 * 60 * 60 * 1000));
   vi.resetAllMocks();
   store.clear();
   imap.append.mockImplementation(async (mailbox: string, raw: Buffer) => {
@@ -314,5 +320,30 @@ describe("sendDraft", () => {
     await sendDraft({ draftId: draft.draftId!, recipients: draft.recipients }, noCopy);
     expect(inMailbox("Sent Messages")).toEqual([]);
     expect(inMailbox("Drafts")).toEqual([]);
+  });
+
+  it("stops at the hourly limit across accounts, then allows more as the hour rolls on", async () => {
+    const second = { ...config.accounts[0], name: "Second" };
+    const limited = { ...config, maxSendsPerHour: 2, accounts: [config.accounts[0], second] };
+    const sendFrom = async (fromAccount: string) => {
+      const draft = (await createDraft({ to: ["b@example.com"], subject: "s", body: "b", fromAccount }, limited)).data!;
+      return sendDraft({ draftId: draft.draftId!, recipients: draft.recipients }, limited);
+    };
+
+    vi.mocked(sendRaw).mockRejectedValueOnce(new DeliveryUnknownError("timeout"));
+    expect((await sendFrom("iCloud")).success).toBe(false); // failed attempts count
+    vi.setSystemTime(now + 30 * 60 * 1000);
+    expect((await sendFrom("Second")).success).toBe(true);
+    expect((await sendFrom("iCloud")).error).toContain("limit of 2 emails an hour");
+    expect(sendRaw).toHaveBeenCalledTimes(2);
+
+    vi.setSystemTime(now + 61 * 60 * 1000);
+    expect((await sendFrom("iCloud")).success).toBe(true);
+    expect((await sendFrom("iCloud")).success).toBe(false);
+  });
+
+  it("limits to 20 an hour by default", async () => {
+    for (let i = 0; i < 20; i++) expect((await send(await newDraft())).success).toBe(true);
+    expect((await send(await newDraft())).error).toContain("limit of 20");
   });
 });

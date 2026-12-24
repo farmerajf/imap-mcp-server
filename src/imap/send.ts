@@ -22,6 +22,18 @@ const MAX_RECIPIENTS = 50;
 // a duplicate email when a client retries, or when removing the draft failed.
 const claimed = new Set<string>();
 
+const HOUR_MS = 60 * 60 * 1000;
+let recentSends: number[] = [];
+
+/** Count a delivery attempt against the rolling hourly limit. False if it is used up. */
+function takeSendSlot(limit: number): boolean {
+  const now = Date.now();
+  recentSends = recentSends.filter((time) => now - time < HOUR_MS);
+  if (recentSends.length >= limit) return false;
+  recentSends.push(now);
+  return true;
+}
+
 // Bcc must never reach recipients. The X- headers are Mail.app's draft
 // bookkeeping, and Date is replaced with the actual time of sending.
 const DROPPED_HEADERS =
@@ -119,6 +131,15 @@ export async function sendDraft(
     }
 
     const raw = prepareForSending(source, new Date());
+
+    // Failed attempts count too, so the limit holds even when delivery is unknown
+    const limit = config.maxSendsPerHour ?? 20;
+    if (!takeSendSlot(limit)) {
+      return {
+        success: false,
+        error: `Not sent: the limit of ${limit} emails an hour has been reached. The draft was kept. The user can raise maxSendsPerHour in config.json`,
+      };
+    }
 
     let delivery: SmtpResult;
     try {

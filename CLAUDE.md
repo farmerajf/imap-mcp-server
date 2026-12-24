@@ -47,6 +47,7 @@ HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the 
 - Message IDs are opaque base64url-encoded refs (`account + mailbox + uid`) so callers never need to pass account/mailbox separately to move/mark/delete/reply/forward
 - All compose tools create drafts only (IMAP APPEND). `send_draft` is the only tool that sends, so clients can require approval for it alone
 - `send_draft` only accepts messages in the drafts mailbox, and the caller must repeat the draft's recipients
+- Sending is capped by `maxSendsPerHour` (default 20, all accounts, in memory), counted before delivery
 - Once SMTP has accepted a message, later failures are reported as warnings, never errors, so callers don't retry and send twice
 - Search uses server-side IMAP criteria (FROM/DATE/FLAG are indexed and fast; TEXT is full-scan)
 - Default search range: last 30 days (pass `all_time: true` to override)

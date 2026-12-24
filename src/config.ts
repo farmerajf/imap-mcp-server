@@ -35,6 +35,8 @@ export interface Config {
   password: string;
   maxResults: number;
   accounts: ImapAccountConfig[];
+  /** Emails send_draft may send in any rolling hour, across all accounts. Defaults to 20. */
+  maxSendsPerHour?: number;
   /**
    * Mailboxes to skip when running cross-mailbox searches (no mailbox filter).
    * FROM/DATE/FLAG criteria are server-indexed and fast regardless; TEXT/BODY
@@ -95,12 +97,18 @@ function applyDefaults(config: Partial<Config>): Config {
     }
   }
 
+  const maxSendsPerHour = config.maxSendsPerHour ?? 20;
+  if (!Number.isInteger(maxSendsPerHour) || maxSendsPerHour < 0) {
+    throw new Error("Config maxSendsPerHour must be a whole number, 0 or more");
+  }
+
   return {
     transport,
     port: config.port || 0,
     password: config.password || "",
     maxResults: config.maxResults || 50,
     accounts: config.accounts || [],
+    maxSendsPerHour,
     excludeSearchMailboxes: config.excludeSearchMailboxes ?? [
       "Junk",
       "Deleted Messages",

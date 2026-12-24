@@ -85,6 +85,8 @@ Sending is off until you add an `smtp` block to an account in `config.json`. It 
 "smtp": { "host": "smtp.mail.me.com", "port": 587 }
 ```
 
+At most 20 emails can be sent in any hour, across all accounts. Set `maxSendsPerHour` at the top level of `config.json` to change this.
+
 ### Managing
 
 | Tool | Description |
