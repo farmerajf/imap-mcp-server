@@ -70,13 +70,20 @@ Starts an HTTP server with Streamable HTTP transport. Endpoint: `http://localhos
 
 ### Composing
 
-All compose tools create **drafts only** — emails are never sent programmatically. Drafts appear in the Drafts folder and sync across devices for review before sending.
+The compose tools only create drafts. `send_draft` is the only tool that sends email, so you can set your MCP client to ask for approval on that tool alone.
 
 | Tool | Description |
 |------|-------------|
-| `send_message` | Create a new email draft |
+| `create_draft` | Create a new email draft |
 | `reply_to_message` | Create a reply draft |
-| `forward_message` | Create a forward draft |
+| `forward_message` | Create a forward draft (without the original's attachments) |
+| `send_draft` | Send a draft immediately |
+
+Sending is off until you add an `smtp` block to an account in `config.json`. It reuses the account's IMAP login unless you set `user` or `password` in the block. For iCloud:
+
+```json
+"smtp": { "host": "smtp.mail.me.com", "port": 587 }
+```
 
 ### Managing
 

@@ -3,6 +3,18 @@ import { resolve } from "path";
 
 export type TransportMode = "stdio" | "http";
 
+export interface SmtpConfig {
+  host: string;
+  port: number;
+  /** TLS from the first byte. Defaults to true on port 465; otherwise STARTTLS is required. */
+  secure?: boolean;
+  /** Default to the account's IMAP credentials. */
+  user?: string;
+  password?: string;
+  /** Save a copy to sentMailbox (default true). Turn off if the provider already does, e.g. Gmail. */
+  saveToSent?: boolean;
+}
+
 export interface ImapAccountConfig {
   name: string;
   host: string;
@@ -13,6 +25,8 @@ export interface ImapAccountConfig {
   draftsMailbox?: string;
   sentMailbox?: string;
   trashMailbox?: string;
+  /** Sending is disabled for the account unless this is set. */
+  smtp?: SmtpConfig;
 }
 
 export interface Config {

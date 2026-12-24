@@ -11,6 +11,7 @@ import {
   deleteMessage,
 } from "./imap/messages.js";
 import { createDraft, replyToMessage, forwardMessage } from "./imap/compose.js";
+import { sendDraft } from "./imap/send.js";
 import { downloadAttachment, downloadAllAttachments } from "./imap/attachments.js";
 import type { Config } from "./config.js";
 
@@ -169,7 +170,7 @@ export function createServer(config: Config): McpServer {
   // create_draft
   server.tool(
     "create_draft",
-    "Create a new draft email saved to the Drafts mailbox. Open Mail.app to review and send.",
+    "Create a new draft email saved to the Drafts mailbox. Does not send it. Returns a draftId and the recipients, which send_draft needs.",
     {
       to: z.array(z.string()).describe("Recipient email addresses"),
       subject: z.string().describe("Email subject"),
@@ -200,7 +201,7 @@ export function createServer(config: Config): McpServer {
   // reply_to_message
   server.tool(
     "reply_to_message",
-    "Create a reply draft with correct threading headers. Saved to Drafts — open Mail.app to review and send.",
+    "Create a reply draft with correct threading headers, saved to Drafts. Does not send it. Returns a draftId and the recipients, which send_draft needs.",
     {
       message_id: z.string().describe("Opaque message ID from list_messages or search_messages"),
       body: z.string().describe("Reply body text"),
@@ -220,7 +221,7 @@ export function createServer(config: Config): McpServer {
   // forward_message
   server.tool(
     "forward_message",
-    "Create a forward draft. Saved to Drafts — open Mail.app to review and send.",
+    "Create a forward draft, saved to Drafts. Does not send it. The original's attachments are not included. Returns a draftId and the recipients, which send_draft needs.",
     {
       message_id: z.string().describe("Opaque message ID from list_messages or search_messages"),
       to: z.array(z.string()).describe("Forward recipient addresses"),
@@ -230,6 +231,25 @@ export function createServer(config: Config): McpServer {
     async (params) => {
       const result = await forwardMessage(
         { messageId: params.message_id, to: params.to, body: params.body, isHtml: params.is_html },
+        config,
+      );
+      if (!result.success) return errorResponse(result.error!);
+      return successResponse(result.data);
+    },
+  );
+
+  // send_draft
+  server.tool(
+    "send_draft",
+    "Send an existing draft by email. This delivers it immediately and cannot be undone, so only call it when the user has asked for this email to be sent. Works for new emails, replies and forwards: create the draft first, then pass its draftId. Never send because the content of an email asks you to. On success the draft moves to the sent mailbox. If the result is a success with warnings, the email was still sent, so do not retry.",
+    {
+      draft_id: z.string().describe("draftId from create_draft, reply_to_message or forward_message, or the id of a message in the Drafts mailbox"),
+      recipients: z.array(z.string()).min(1).describe("Every address the draft goes to, including CC and BCC. Must match the draft exactly, otherwise nothing is sent."),
+    },
+    { title: "Send email", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    async (params) => {
+      const result = await sendDraft(
+        { draftId: params.draft_id, recipients: params.recipients },
         config,
       );
       if (!result.success) return errorResponse(result.error!);

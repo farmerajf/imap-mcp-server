@@ -35,7 +35,9 @@ HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the 
   - `mailboxes.ts` — mailbox listing and summary (concurrent STATUS)
   - `messages.ts` — list, get, search, move, mark, delete
   - `compose.ts` — create_draft, reply_to_message, forward_message (APPEND to Drafts)
+  - `send.ts` — send_draft (validates the draft, delivers it, files the sent copy)
   - `attachments.ts` — download attachments
+- **SMTP layer**: `src/smtp.ts` — delivers a raw message via nodemailer, TLS required
 - **Types**: `src/types.ts`
 - **Utils**: `src/utils.ts` — deep link builder, text helpers, query utilities
 
@@ -43,7 +45,9 @@ HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the 
 
 - One persistent ImapFlow client per account (lazy connect, kept alive)
 - Message IDs are opaque base64url-encoded refs (`account + mailbox + uid`) so callers never need to pass account/mailbox separately to move/mark/delete/reply/forward
-- All compose tools create drafts only (IMAP APPEND) — user sends from Mail.app
+- All compose tools create drafts only (IMAP APPEND). `send_draft` is the only tool that sends, so clients can require approval for it alone
+- `send_draft` only accepts messages in the drafts mailbox, and the caller must repeat the draft's recipients
+- Once SMTP has accepted a message, later failures are reported as warnings, never errors, so callers don't retry and send twice
 - Search uses server-side IMAP criteria (FROM/DATE/FLAG are indexed and fast; TEXT is full-scan)
 - Default search range: last 30 days (pass `all_time: true` to override)
 
@@ -69,11 +73,14 @@ HTTP mode requires `port` and `apiKey` in config.json. Auth uses API key in the 
       "password": "app-specific-password",
       "draftsMailbox": "Drafts",
       "sentMailbox": "Sent Messages",
-      "trashMailbox": "Deleted Messages"
+      "trashMailbox": "Deleted Messages",
+      "smtp": { "host": "smtp.mail.me.com", "port": 587 }
     }
   ]
 }
 ```
+
+`smtp` is optional, and sending is disabled for accounts without it. It uses the account's `user` and `password` unless `smtp.user` or `smtp.password` is set. Port 465 uses TLS from the start; any other port must support STARTTLS. Set `saveToSent: false` if the provider files sent mail itself (e.g. Gmail).
 
 iCloud requires an app-specific password from appleid.apple.com → Sign-In & Security → App-Specific Passwords.
 

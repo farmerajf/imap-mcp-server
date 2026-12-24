@@ -1,15 +1,10 @@
 import { createTransport } from "nodemailer";
-import { simpleParser, type AddressObject } from "mailparser";
-import type { Config } from "../config.js";
+import { simpleParser } from "mailparser";
+import type { Config, ImapAccountConfig } from "../config.js";
 import { findAccount } from "../config.js";
 import type { JXAResult } from "../types.js";
-import { withClient, withMailbox, decodeMessageRef } from "./client.js";
-
-function addressList(obj: AddressObject | AddressObject[] | undefined): string[] {
-  if (!obj) return [];
-  const items = Array.isArray(obj) ? obj : [obj];
-  return items.flatMap((ao) => ao.value.map((e) => e.address).filter(Boolean) as string[]);
-}
+import { addressList, allRecipients } from "./addresses.js";
+import { withClient, withMailbox, decodeMessageRef, encodeMessageRef } from "./client.js";
 
 async function buildRawMessage(options: Parameters<ReturnType<typeof createTransport>["sendMail"]>[0]): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -39,7 +34,12 @@ async function buildRaw(options: {
   headers?: Record<string, string>;
 }): Promise<Buffer> {
   // nodemailer exposes its internal MailComposer via the stream API
-  const transport = createTransport({ streamTransport: true, newline: "unix" });
+  const transport = createTransport({
+    streamTransport: true,
+    newline: "unix",
+    disableFileAccess: true,
+    disableUrlAccess: true,
+  });
   return new Promise((resolve, reject) => {
     transport.sendMail(options, (err, info) => {
       if (err) return reject(err);
@@ -54,6 +54,33 @@ async function buildRaw(options: {
   });
 }
 
+export interface DraftResult {
+  success: boolean;
+  message: string;
+  /** Pass to sendDraft. Absent if the server didn't report the new message's UID. */
+  draftId?: string;
+  /** Everyone the draft is addressed to, including CC and BCC. */
+  recipients: string[];
+}
+
+async function saveDraft(
+  account: ImapAccountConfig,
+  raw: Buffer,
+  label: string,
+): Promise<DraftResult> {
+  const drafts = account.draftsMailbox ?? "Drafts";
+  const appended = await withClient(account, (client) =>
+    client.append(drafts, raw, ["\\Draft", "\\Seen"], new Date()),
+  );
+  const uid = appended ? appended.uid : undefined;
+  return {
+    success: true,
+    message: `${label} created, not sent. Review it in the Drafts mailbox, or send it with send_draft`,
+    ...(uid ? { draftId: encodeMessageRef(account.name, drafts, uid) } : {}),
+    recipients: allRecipients(await simpleParser(raw)),
+  };
+}
+
 export async function createDraft(
   params: {
     to: string[];
@@ -65,10 +92,9 @@ export async function createDraft(
     isHtml?: boolean;
   },
   config: Config,
-): Promise<JXAResult<{ success: boolean; message: string }>> {
+): Promise<JXAResult<DraftResult>> {
   try {
     const account = findAccount(config, params.fromAccount);
-    const drafts = account.draftsMailbox ?? "Drafts";
 
     const raw = await buildRaw({
       from: account.user,
@@ -79,13 +105,9 @@ export async function createDraft(
       ...(params.isHtml ? { html: params.body } : { text: params.body }),
     });
 
-    await withClient(account, async (client) => {
-      await client.append(drafts, raw, ["\\Draft", "\\Seen"], new Date());
-    });
-
     return {
       success: true,
-      data: { success: true, message: "Draft created — open Drafts in Mail.app to review and send" },
+      data: await saveDraft(account, raw, "Draft"),
     };
   } catch (e: unknown) {
     return { success: false, error: String(e) };
@@ -100,13 +122,12 @@ export async function replyToMessage(
     isHtml?: boolean;
   },
   config: Config,
-): Promise<JXAResult<{ success: boolean; message: string }>> {
+): Promise<JXAResult<DraftResult>> {
   try {
     const ref = decodeMessageRef(params.messageId);
     if (!ref) return { success: false, error: `Invalid message ID: ${params.messageId}` };
 
     const account = findAccount(config, ref.account);
-    const drafts = account.draftsMailbox ?? "Drafts";
 
     let originalSource: Buffer | null = null;
     await withMailbox(account, ref.mailbox, async (client) => {
@@ -122,18 +143,28 @@ export async function replyToMessage(
     if (!originalSource) return { success: false, error: "Original message not found" };
 
     const original = await simpleParser(originalSource);
-    const originalFrom = original.from?.value?.[0];
     const originalMessageId = original.messageId ?? "";
     const existingRefs = original.references ?? [];
     const refList = Array.isArray(existingRefs) ? existingRefs : [existingRefs];
     const references = [...refList, originalMessageId].filter(Boolean).join(" ");
 
-    const replyTo = [originalFrom?.address].filter(Boolean) as string[];
+    // Reply-To is where the sender asked for replies to go
+    const replyTo = addressList(original.replyTo);
+    const to = replyTo.length > 0 ? replyTo : addressList(original.from);
+    const cc: string[] = [];
     if (params.replyAll) {
-      for (const addr of addressList(original.to)) {
-        if (addr !== account.user) replyTo.push(addr);
-      }
+      const seen = new Set([account.user, ...to].map((a) => a.toLowerCase()));
+      const addOthers = (target: string[], found: string[]) => {
+        for (const addr of found) {
+          if (seen.has(addr.toLowerCase())) continue;
+          seen.add(addr.toLowerCase());
+          target.push(addr);
+        }
+      };
+      addOthers(to, addressList(original.to));
+      addOthers(cc, addressList(original.cc));
     }
+    if (to.length === 0) return { success: false, error: "Original message has no address to reply to" };
 
     const subject = original.subject?.startsWith("Re:")
       ? original.subject
@@ -141,19 +172,16 @@ export async function replyToMessage(
 
     const raw = await buildRaw({
       from: account.user,
-      to: replyTo.join(", "),
+      to: to.join(", "),
+      cc: cc.join(", ") || undefined,
       subject,
       ...(params.isHtml ? { html: params.body } : { text: params.body }),
       headers: { "In-Reply-To": originalMessageId, References: references },
     });
 
-    await withClient(account, async (client) => {
-      await client.append(drafts, raw, ["\\Draft", "\\Seen"], new Date());
-    });
-
     return {
       success: true,
-      data: { success: true, message: "Reply draft created — open Drafts in Mail.app to review and send" },
+      data: await saveDraft(account, raw, "Reply draft"),
     };
   } catch (e: unknown) {
     return { success: false, error: String(e) };
@@ -168,13 +196,12 @@ export async function forwardMessage(
     isHtml?: boolean;
   },
   config: Config,
-): Promise<JXAResult<{ success: boolean; message: string }>> {
+): Promise<JXAResult<DraftResult>> {
   try {
     const ref = decodeMessageRef(params.messageId);
     if (!ref) return { success: false, error: `Invalid message ID: ${params.messageId}` };
 
     const account = findAccount(config, ref.account);
-    const drafts = account.draftsMailbox ?? "Drafts";
 
     let originalSource: Buffer | null = null;
     await withMailbox(account, ref.mailbox, async (client) => {
@@ -212,13 +239,9 @@ export async function forwardMessage(
       text: forwardedText,
     });
 
-    await withClient(account, async (client) => {
-      await client.append(drafts, raw, ["\\Draft", "\\Seen"], new Date());
-    });
-
     return {
       success: true,
-      data: { success: true, message: "Forward draft created — open Drafts in Mail.app to review and send" },
+      data: await saveDraft(account, raw, "Forward draft"),
     };
   } catch (e: unknown) {
     return { success: false, error: String(e) };
