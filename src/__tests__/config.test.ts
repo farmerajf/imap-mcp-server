@@ -117,3 +117,22 @@ describe("loadConfig — http mode (no --stdio flag)", () => {
     expect(() => load({ publicUrl: "imap.example.com" })).toThrow("publicUrl");
   });
 });
+
+describe("loadConfig — maxSendsPerHour", () => {
+  const load = (maxSendsPerHour?: unknown) => {
+    mockedExists.mockReturnValue(true);
+    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, password: "secret", maxSendsPerHour }));
+    return loadConfig().maxSendsPerHour;
+  };
+
+  it("defaults to 20 and accepts 0 or more", () => {
+    expect(load()).toBe(20);
+    expect(load(0)).toBe(0);
+    expect(load(5)).toBe(5);
+  });
+
+  it("rejects values that would silently disable the limit", () => {
+    expect(() => load("lots")).toThrow("maxSendsPerHour");
+    expect(() => load(-1)).toThrow("maxSendsPerHour");
+  });
+});

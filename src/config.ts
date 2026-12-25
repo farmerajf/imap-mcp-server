@@ -4,6 +4,18 @@ import { join, resolve } from "path";
 
 export type TransportMode = "stdio" | "http";
 
+export interface SmtpConfig {
+  host: string;
+  port: number;
+  /** TLS from the first byte. Defaults to true on port 465; otherwise STARTTLS is required. */
+  secure?: boolean;
+  /** Default to the account's IMAP credentials. */
+  user?: string;
+  password?: string;
+  /** Save a copy to sentMailbox (default true). Turn off if the provider already does, e.g. Gmail. */
+  saveToSent?: boolean;
+}
+
 export interface ImapAccountConfig {
   name: string;
   host: string;
@@ -14,6 +26,8 @@ export interface ImapAccountConfig {
   draftsMailbox?: string;
   sentMailbox?: string;
   trashMailbox?: string;
+  /** Sending is disabled for the account unless this is set. */
+  smtp?: SmtpConfig;
 }
 
 export interface Config {
@@ -34,6 +48,8 @@ export interface Config {
   attachmentsDirectory: string;
   maxResults: number;
   accounts: ImapAccountConfig[];
+  /** Emails send_draft may send in any rolling hour, across all accounts. Defaults to 20. */
+  maxSendsPerHour?: number;
   /**
    * Mailboxes to skip when running cross-mailbox searches (no mailbox filter).
    * FROM/DATE/FLAG criteria are server-indexed and fast regardless; TEXT/BODY
@@ -97,6 +113,11 @@ function applyDefaults(config: Partial<Config>): Config {
     }
   }
 
+  const maxSendsPerHour = config.maxSendsPerHour ?? 20;
+  if (!Number.isInteger(maxSendsPerHour) || maxSendsPerHour < 0) {
+    throw new Error("Config maxSendsPerHour must be a whole number, 0 or more");
+  }
+
   return {
     transport,
     port: config.port || 0,
@@ -109,6 +130,7 @@ function applyDefaults(config: Partial<Config>): Config {
       : join(homedir(), "Downloads"),
     maxResults: config.maxResults || 50,
     accounts: config.accounts || [],
+    maxSendsPerHour,
     excludeSearchMailboxes: config.excludeSearchMailboxes ?? [
       "Junk",
       "Deleted Messages",
