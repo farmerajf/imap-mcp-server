@@ -1,10 +1,10 @@
 import { createTransport } from "nodemailer";
-import { simpleParser } from "mailparser";
 import type { Config, ImapAccountConfig } from "../config.js";
 import { findAccount } from "../config.js";
 import type { JXAResult } from "../types.js";
 import { addressList, allRecipients } from "./addresses.js";
 import { withClient, withMailbox, decodeMessageRef, encodeMessageRef } from "./client.js";
+import { parseMessage } from "./parse.js";
 
 async function buildRawMessage(options: Parameters<ReturnType<typeof createTransport>["sendMail"]>[0]): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -77,7 +77,7 @@ async function saveDraft(
     success: true,
     message: `${label} created, not sent. Review it in the Drafts mailbox, or send it with send_draft`,
     ...(uid ? { draftId: encodeMessageRef(account.name, drafts, uid) } : {}),
-    recipients: allRecipients(await simpleParser(raw)),
+    recipients: allRecipients(await parseMessage(raw)),
   };
 }
 
@@ -142,7 +142,7 @@ export async function replyToMessage(
 
     if (!originalSource) return { success: false, error: "Original message not found" };
 
-    const original = await simpleParser(originalSource);
+    const original = await parseMessage(originalSource);
     const originalMessageId = original.messageId ?? "";
     const existingRefs = original.references ?? [];
     const refList = Array.isArray(existingRefs) ? existingRefs : [existingRefs];
@@ -216,7 +216,7 @@ export async function forwardMessage(
 
     if (!originalSource) return { success: false, error: "Original message not found" };
 
-    const original = await simpleParser(originalSource);
+    const original = await parseMessage(originalSource);
     const subject = original.subject?.startsWith("Fwd:")
       ? original.subject
       : `Fwd: ${original.subject ?? ""}`;

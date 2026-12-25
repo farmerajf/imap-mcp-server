@@ -1,10 +1,10 @@
-import { simpleParser } from "mailparser";
 import type { Config } from "../config.js";
 import { findAccount } from "../config.js";
 import type { JXAResult } from "../types.js";
 import { DeliveryUnknownError, sendRaw, type SmtpResult } from "../smtp.js";
 import { addressList, allRecipients, isValidAddress, uniqueAddresses } from "./addresses.js";
 import { decodeMessageRef, withClient, withMailbox } from "./client.js";
+import { parseMessage } from "./parse.js";
 
 export interface SendResult {
   success: boolean;
@@ -107,7 +107,7 @@ export async function sendDraft(
       return { success: false, error: "Draft not found. It may have been edited, sent or deleted" };
     }
 
-    const draft = await simpleParser(source);
+    const draft = await parseMessage(source);
     const from = addressList(draft.from)[0];
     if (!from) return { success: false, error: "Draft has no From address" };
 

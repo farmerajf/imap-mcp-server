@@ -16,6 +16,10 @@ import {
 // image/attachment can't turn a text-part download into a multi-minute pull.
 const MAX_BODY_PART_BYTES = 500_000;
 
+// Only the start of the body is needed for a preview. Unbounded, this pulled
+// every attachment on the page into memory: 100 large emails is gigabytes.
+const PREVIEW_PART = { key: "TEXT", maxLength: 1000 };
+
 // Cap the readable text we hand back. HTML marketing/booking emails can
 // decode to 100k+ characters of body copy — far more than needed to
 // understand the email, and enough on its own to blow a client's response
@@ -240,7 +244,7 @@ export async function listMessages(
       const messages: MessageSummary[] = [];
       for await (const msg of client.fetch(
         pageUids as unknown as string,
-        { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, bodyParts: ["TEXT"] },
+        { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, bodyParts: [PREVIEW_PART] },
         { uid: true },
       )) {
         messages.push(formatSummary(msg as unknown as Record<string, unknown>, params.mailbox, account.name));
@@ -453,7 +457,7 @@ export async function searchMessages(
 
               for await (const msg of client.fetch(
                 take as unknown as string,
-                { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, bodyParts: ["TEXT"] },
+                { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true, bodyParts: [PREVIEW_PART] },
                 { uid: true },
               )) {
                 allMessages.push(

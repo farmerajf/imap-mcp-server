@@ -1,5 +1,6 @@
 import { readFileSync, existsSync } from "fs";
-import { resolve } from "path";
+import { homedir } from "os";
+import { join, resolve } from "path";
 
 export type TransportMode = "stdio" | "http";
 
@@ -32,7 +33,19 @@ export interface ImapAccountConfig {
 export interface Config {
   transport: TransportMode;
   port: number;
+  /**
+   * Address the HTTP server listens on. Defaults to 127.0.0.1, which is what a
+   * tunnel or reverse proxy on the same machine needs. The server itself only
+   * speaks plain HTTP, so don't expose it directly to a network you don't trust.
+   */
+  host: string;
   password: string;
+  /** Public origin, e.g. "https://imap-mcp.example.com". Otherwise taken from each request. */
+  publicUrl?: string;
+  /** Extra OAuth callback URLs to accept, matched exactly. Claude, ChatGPT and localhost are built in. */
+  allowedRedirectUris?: string[];
+  /** The only directory attachments can be saved to. Defaults to ~/Downloads. */
+  attachmentsDirectory: string;
   maxResults: number;
   accounts: ImapAccountConfig[];
   /** Emails send_draft may send in any rolling hour, across all accounts. Defaults to 20. */
@@ -95,6 +108,9 @@ function applyDefaults(config: Partial<Config>): Config {
     if (typeof config.password !== "string" || config.password.length === 0) {
       throw new Error("Config must have a non-empty password for HTTP mode");
     }
+    if (config.publicUrl !== undefined && !URL.canParse(config.publicUrl)) {
+      throw new Error("Config publicUrl must be a full URL, e.g. https://imap-mcp.example.com");
+    }
   }
 
   const maxSendsPerHour = config.maxSendsPerHour ?? 20;
@@ -105,7 +121,13 @@ function applyDefaults(config: Partial<Config>): Config {
   return {
     transport,
     port: config.port || 0,
+    host: config.host || "127.0.0.1",
     password: config.password || "",
+    publicUrl: config.publicUrl,
+    allowedRedirectUris: config.allowedRedirectUris,
+    attachmentsDirectory: config.attachmentsDirectory
+      ? resolve(config.attachmentsDirectory.replace(/^~(?=\/|$)/, homedir()))
+      : join(homedir(), "Downloads"),
     maxResults: config.maxResults || 50,
     accounts: config.accounts || [],
     maxSendsPerHour,

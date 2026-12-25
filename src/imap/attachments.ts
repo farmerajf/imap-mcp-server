@@ -1,15 +1,16 @@
-import { simpleParser } from "mailparser";
-import { writeFile, mkdir } from "fs/promises";
-import { join, basename, dirname, extname } from "path";
+import { basename, dirname } from "node:path";
+import type { ParsedMail } from "mailparser";
 import type { Config } from "../config.js";
 import { findAccount } from "../config.js";
 import type { JXAResult, DownloadedAttachment, DownloadedAttachments } from "../types.js";
 import { withMailbox, decodeMessageRef } from "./client.js";
+import { parseMessage } from "./parse.js";
+import { openSaveDirectory, safeFilename, saveNewFile } from "./save-file.js";
 
 async function fetchParsed(
   config: Config,
   messageId: string,
-): Promise<{ parsed: Awaited<ReturnType<typeof simpleParser>>; account: ReturnType<typeof findAccount> }> {
+): Promise<{ parsed: ParsedMail; account: ReturnType<typeof findAccount> }> {
   const ref = decodeMessageRef(messageId);
   if (!ref) throw new Error(`Invalid message ID: ${messageId}`);
 
@@ -27,15 +28,8 @@ async function fetchParsed(
   });
 
   if (!sourceBuffer) throw new Error("Message not found");
-  const parsed = await simpleParser(sourceBuffer);
+  const parsed = await parseMessage(sourceBuffer);
   return { parsed, account };
-}
-
-function resolveCollision(path: string): string {
-  const dir = dirname(path);
-  const ext = extname(path);
-  const base = basename(path, ext);
-  return join(dir, `${base}_${Date.now()}${ext}`);
 }
 
 export async function downloadAttachment(
@@ -59,19 +53,12 @@ export async function downloadAttachment(
       return { success: false, error: `Attachment not found: ${params.attachmentName}` };
     }
 
-    await mkdir(dirname(params.savePath), { recursive: true });
-
-    let finalPath = params.savePath;
-    try {
-      await writeFile(finalPath, target.content, { flag: "wx" });
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-        finalPath = resolveCollision(params.savePath);
-        await writeFile(finalPath, target.content);
-      } else {
-        throw err;
-      }
-    }
+    const directory = await openSaveDirectory(config.attachmentsDirectory, dirname(params.savePath));
+    const finalPath = await saveNewFile(
+      directory,
+      safeFilename(basename(params.savePath)),
+      target.content,
+    );
 
     return {
       success: true,
@@ -103,23 +90,12 @@ export async function downloadAllAttachments(
       return { success: false, error: "No attachments found on this message" };
     }
 
-    await mkdir(params.saveDirectory, { recursive: true });
+    const directory = await openSaveDirectory(config.attachmentsDirectory, params.saveDirectory);
 
     const files: DownloadedAttachment[] = [];
     for (const att of attachments) {
-      const filename = att.filename ?? `attachment_${Date.now()}`;
-      let savePath = join(params.saveDirectory, filename);
-
-      try {
-        await writeFile(savePath, att.content, { flag: "wx" });
-      } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-          savePath = resolveCollision(savePath);
-          await writeFile(savePath, att.content);
-        } else {
-          throw err;
-        }
-      }
+      const filename = safeFilename(att.filename);
+      const savePath = await saveNewFile(directory, filename, att.content);
 
       files.push({
         success: true,

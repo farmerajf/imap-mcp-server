@@ -57,7 +57,7 @@ export async function sendRaw(
     await transport.verify();
 
     try {
-      const info = await transport.sendMail({ envelope, raw });
+      const info = await transport.sendMail({ envelope: { from: envelope.from, to: envelope.to }, raw });
       return {
         accepted: (info.accepted ?? []).map(addressOf),
         rejected: (info.rejected ?? []).map(addressOf),
