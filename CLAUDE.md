@@ -22,13 +22,14 @@ Configured via `config.json` (or `CONFIG_PATH` env var) or CLI args (`--stdio`).
 - **stdio** (default): For Claude Desktop and local use
 - **http**: HTTP server with Streamable HTTP transport for remote access (Claude Web, iOS, etc.)
 
-HTTP mode requires `port` and `password` in config.json, and listens on `host` (default `127.0.0.1`, behind a tunnel or reverse proxy that provides HTTPS). Clients authenticate with OAuth (authorization code + PKCE, password sign-in page) and call `POST /mcp` with a bearer token.
+HTTP mode requires `port`, plus either `"signIn": "passkey"` with an https `publicUrl`, or a `password`. It listens on `host` (default `127.0.0.1`, behind a tunnel or reverse proxy that provides HTTPS). Clients authenticate with OAuth (authorization code + PKCE, approved on a passkey or password sign-in page) and call `POST /mcp` with a bearer token.
 
 ## Architecture
 
 - **Entry point**: `src/index.ts` — transport selection and startup
-- **HTTP app**: `src/http.ts` — Express app: security headers, `/mcp` routes, error handling
-- **OAuth**: `src/oauth.ts` — sign-in flow and token check; `src/tokens.ts` — hashed token storage; `src/login-limiter.ts` — password guessing limits
+- **HTTP app**: `src/http.ts` — Express app: security headers, `/mcp` routes (also served at `/`), error handling
+- **OAuth**: `src/oauth.ts` — sign-in flow and token check; `src/tokens.ts` — hashed token storage; `src/login-limiter.ts` — per-address attempt limits; `src/pages.ts` — shared sign-in page bits
+- **Passkeys**: `src/passkey-auth.ts` — WebAuthn sign-in and enrollment routes (SimpleWebAuthn); `src/passkeys.ts` — `passkeys.json`, re-read on every use so CLI changes apply at once, and changed only under `passkeys.json.lock`; `src/passkeys-cli.ts` — `npm run passkeys -- add|list|remove`
 - **Config**: `src/config.ts` — loads config.json, validates per transport mode
 - **Server**: `src/server.ts` — registers all MCP tools with Zod schemas
 - **IMAP layer**: `src/imap/` — direct IMAP via imapflow, no Mail.app required
@@ -56,6 +57,8 @@ HTTP mode requires `port` and `password` in config.json, and listens on `host` (
 - Search uses server-side IMAP criteria (FROM/DATE/FLAG are indexed and fast; TEXT is full-scan)
 - Email content is hostile input: parse raw messages with `parseMessage`, not `simpleParser`; use linear-time HTML handling (no regexes that can backtrack); pass sender-chosen names through `safeFilename`
 - Only `isAllowedRedirectUri` addresses may receive an OAuth code. Loosening it lets a phishing link steal mailbox access
+- With `"signIn": "passkey"`, never accept a password, and only a CLI-issued one-time link may add a passkey. WebAuthn checks stay in SimpleWebAuthn: require user verification, `none` attestation only, the `publicUrl` origin and RP ID, single-use challenges tied to the browser by cookie, and compare-and-set on the counter
+- Every grant made with a passkey records its credential ID, and `TokenStore` refuses it once that passkey is gone
 - Dependencies are pinned to exact versions, and `.npmrc` turns off install scripts
 - Default search range: last 30 days (pass `all_time: true` to override)
 

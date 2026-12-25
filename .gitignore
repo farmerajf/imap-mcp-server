@@ -5,3 +5,6 @@ dist/
 config.json
 tokens.json
 tokens.json.*.tmp
+passkeys.json
+passkeys.json.*.tmp
+passkeys.json.lock

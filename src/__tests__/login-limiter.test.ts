@@ -11,3 +11,15 @@ it.each([
   for (let i = 0; i < 5; i++) limiter.recordFailure(a);
   expect(limiter.isBlocked(b)).toBe(shared);
 });
+
+it("can count attempts per address with no global limit", () => {
+  let clock = 0;
+  const limiter = new LoginLimiter(() => clock, { perClient: { max: 2, windowMs: 1000 } });
+  for (let i = 0; i < 100; i++) limiter.recordFailure(`192.0.2.${i}`);
+  expect(limiter.isBlocked("198.51.100.1")).toBe(false);
+  limiter.recordFailure("198.51.100.1");
+  limiter.recordFailure("198.51.100.1");
+  expect(limiter.isBlocked("198.51.100.1")).toBe(true);
+  clock = 1000;
+  expect(limiter.isBlocked("198.51.100.1")).toBe(false);
+});

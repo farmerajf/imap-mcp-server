@@ -75,4 +75,48 @@ describe("TokenStore", () => {
     clock += 180 * 24 * 60 * 60 * 1000;
     expect(store.refresh(refreshToken)).toBeNull();
   });
+
+  describe("with passkeys", () => {
+    const active = new Set(["key-1", "key-2"]);
+    const withPasskeys = () =>
+      new TokenStore(file, "passkey sign-in", () => clock, { isCredentialActive: (id) => active.has(id) });
+
+    it("stops a grant working once its passkey is removed", () => {
+      const store = withPasskeys();
+      const one = store.issue("c", undefined, "key-1");
+      const two = store.issue("c", undefined, "key-2");
+      active.delete("key-1");
+      expect(store.isValidAccessToken(one.accessToken)).toBe(false);
+      expect(store.refresh(one.refreshToken)).toBeNull();
+      expect(store.isValidAccessToken(two.accessToken)).toBe(true);
+      // Putting the same id back doesn't revive the grant: refreshing revoked it
+      active.add("key-1");
+      expect(store.refresh(one.refreshToken)).toBeNull();
+    });
+
+    it("keeps the passkey through refreshes and restarts", () => {
+      const { refreshToken } = withPasskeys().issue("c", undefined, "key-2");
+      const next = withPasskeys().refresh(refreshToken)!;
+      active.delete("key-2");
+      expect(withPasskeys().isValidAccessToken(next.accessToken)).toBe(false);
+      active.add("key-2");
+    });
+
+    it("refuses to issue a grant without an active passkey", () => {
+      expect(() => withPasskeys().issue("c")).toThrow();
+      expect(() => withPasskeys().issue("c", undefined, "gone")).toThrow();
+    });
+
+    it("refuses grants from password sign-in", () => {
+      const { accessToken } = open("passkey sign-in").issue("c");
+      expect(withPasskeys().isValidAccessToken(accessToken)).toBe(false);
+    });
+
+    it("records which passkey approved each grant, and no token", () => {
+      const { accessToken } = withPasskeys().issue("c", undefined, "key-1");
+      const saved = readFileSync(file, "utf8");
+      expect(saved).toContain("key-1");
+      expect(saved).not.toContain(accessToken);
+    });
+  });
 });
