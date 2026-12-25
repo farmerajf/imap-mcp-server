@@ -4,3 +4,4 @@ dist/
 .DS_Store
 config.json
 tokens.json
+tokens.json.*.tmp

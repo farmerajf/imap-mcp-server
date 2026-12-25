@@ -158,4 +158,23 @@ describe("htmlToText", () => {
   it("collapses runs of 3+ newlines down to a single blank line", () => {
     expect(htmlToText("<p>A</p>\n\n\n\n<p>B</p>")).toBe("A\n\nB");
   });
+
+  it("handles nested tags, unclosed links and closing tags with spaces", () => {
+    expect(htmlToText('<a class="x" href="https://e.test"><b>Go</b></a >!')).toBe("Go (https://e.test)!");
+    expect(htmlToText('<a href="https://e.test">text')).toBe("text");
+    expect(htmlToText("<script>a<b>c</script >ok")).toBe("ok");
+    expect(htmlToText("1 < 2")).toBe("1 < 2");
+  });
+
+  // Regression: one email made of "<" characters froze the server for minutes
+  it.each(["<", "<script>", "<style>", "<a href='x'>", "<a href='x'>y</a>", "<a href=\"", "&lt;", "\n "])(
+    "handles 500KB of %j quickly",
+    (piece) => {
+      const html = piece.repeat(500_000 / piece.length);
+      const started = performance.now();
+      htmlToText(html);
+      stripHtml(html);
+      expect(performance.now() - started).toBeLessThan(2000);
+    },
+  );
 });

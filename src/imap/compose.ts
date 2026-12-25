@@ -1,9 +1,10 @@
 import { createTransport } from "nodemailer";
-import { simpleParser, type AddressObject } from "mailparser";
+import type { AddressObject } from "mailparser";
 import type { Config } from "../config.js";
 import { findAccount } from "../config.js";
 import type { JXAResult } from "../types.js";
 import { withClient, withMailbox, decodeMessageRef } from "./client.js";
+import { parseMessage } from "./parse.js";
 
 function addressList(obj: AddressObject | AddressObject[] | undefined): string[] {
   if (!obj) return [];
@@ -121,7 +122,7 @@ export async function replyToMessage(
 
     if (!originalSource) return { success: false, error: "Original message not found" };
 
-    const original = await simpleParser(originalSource);
+    const original = await parseMessage(originalSource);
     const originalFrom = original.from?.value?.[0];
     const originalMessageId = original.messageId ?? "";
     const existingRefs = original.references ?? [];
@@ -189,7 +190,7 @@ export async function forwardMessage(
 
     if (!originalSource) return { success: false, error: "Original message not found" };
 
-    const original = await simpleParser(originalSource);
+    const original = await parseMessage(originalSource);
     const subject = original.subject?.startsWith("Fwd:")
       ? original.subject
       : `Fwd: ${original.subject ?? ""}`;

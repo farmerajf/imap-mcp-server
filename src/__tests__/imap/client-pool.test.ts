@@ -7,7 +7,7 @@ class FakeFlow {
   closed = false;
   connects = 0;
   private release!: () => void;
-  constructor() {
+  constructor(readonly options: { doSTARTTLS?: boolean } = {}) {
     instances.push(this);
   }
   on() {}
@@ -31,7 +31,7 @@ class FakeFlow {
 
 vi.mock("imapflow", () => ({ ImapFlow: FakeFlow }));
 
-const { withClient, closeClient } = await import("../../imap/client.js");
+const { withClient, closeClient, getClient } = await import("../../imap/client.js");
 
 const account = { name: "Test", host: "h", port: 993, user: "u", password: "p" } as never;
 
@@ -62,5 +62,22 @@ describe("IMAP client cache", () => {
     expect(instances[0].closed).toBe(true);
     instances[1].finishConnect();
     expect(await second).toBe(instances[1]);
+  });
+});
+
+describe("transport security", () => {
+  const optionsFor = (extra: object) => {
+    const other = { name: `tls-${JSON.stringify(extra)}`, host: "mail.test", port: 143, user: "u", password: "p", ...extra };
+    getClient(other as never);
+    return instances.at(-1)!.options;
+  };
+
+  it("requires STARTTLS when the connection doesn't start encrypted", () => {
+    expect(optionsFor({ secure: false }).doSTARTTLS).toBe(true);
+  });
+
+  it("leaves TLS connections and local bridges alone", () => {
+    expect(optionsFor({}).doSTARTTLS).toBeUndefined();
+    expect(optionsFor({ secure: false, host: "127.0.0.1" }).doSTARTTLS).toBeUndefined();
   });
 });
