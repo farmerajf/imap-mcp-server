@@ -61,7 +61,25 @@ Claude Desktop config (`claude_desktop_config.json`):
 npm start
 ```
 
-Starts an HTTP server with Streamable HTTP transport. Endpoint: `http://localhost:{port}/mcp`. Clients sign in with OAuth using the `password` from `config.json`. See [Security](#security).
+Starts an HTTP server with Streamable HTTP transport. Endpoint: `http://localhost:{port}/mcp`. Clients sign in with OAuth, approved with a passkey (recommended) or the `password` from `config.json`. See [Security](#security).
+
+### Signing in with a passkey
+
+With passkeys, nobody can give an app access to your email without a passkey you added, usually one in iCloud Keychain unlocked with Face ID or Touch ID. There is no password to steal or guess.
+
+1. Set `publicUrl` to the server's https address and add `"signIn": "passkey"` to `config.json`. You can delete `password`.
+2. Build and start the server (`npm start`).
+3. In the server's folder, run `npm run passkeys -- add "Adam's iPhone"`. It prints a link that works once, for 10 minutes.
+4. Open the link on the device that will keep the passkey, tap **Create a passkey**, and confirm with Face ID or Touch ID.
+5. Reconnect each app. Switching to passkeys signs out every app that signed in with the password.
+
+```bash
+npm run passkeys -- list                 # passkeys that can sign in
+npm run passkeys -- add "Work laptop"    # another one-time link
+npm run passkeys -- remove 3fa9c1e0b2    # apps this passkey approved lose access at once
+```
+
+Passkeys belong to the server's host name. If `publicUrl` moves to another host, add new passkeys there.
 
 ## Tools
 
@@ -108,7 +126,8 @@ At most 20 emails can be sent in any hour, across all accounts. Set `maxSendsPer
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `port` | number | — | HTTP server port |
-| `password` | string | — | Password for signing in over HTTP. Use at least 16 random characters. Changing it signs out every client |
+| `signIn` | `"passkey"` or `"password"` | `"password"` | How sign-ins are approved. `"passkey"` turns password sign-in off and needs `publicUrl` to be an https address |
+| `password` | string | — | Password for signing in over HTTP, when `signIn` is `"password"`. Use at least 16 random characters. Changing it signs out every client |
 | `host` | string | `127.0.0.1` | Address to listen on. The default only accepts connections from this computer, such as a tunnel or reverse proxy |
 | `publicUrl` | string | from the request | The server's public URL |
 | `allowedRedirectUris` | string[] | `[]` | Extra OAuth callback URLs to accept, matched exactly. Claude, ChatGPT and apps on localhost are built in |
@@ -121,9 +140,12 @@ Transport is selected by CLI flag: `--stdio` for stdio, otherwise HTTP.
 
 In HTTP mode this server gives whoever holds a token full access to your email.
 
-- **Sign-in**: OAuth with PKCE. Codes are only sent to allowed callback URLs, and the sign-in page shows where access is going. Five wrong passwords block an address for 15 minutes, and 50 in an hour block all new sign-ins. Clients that are already signed in are not affected.
-- **Tokens**: access tokens last an hour. Refresh tokens rotate and expire after 180 days without use. Only hashes are stored, in `tokens.json`.
-- **Revoking access**: change `password` in `config.json` and restart. Every client has to sign in again.
+- **Sign-in**: OAuth with PKCE. Codes are only sent to allowed callback URLs, and the sign-in page shows where access is going.
+- **Passkeys** (`"signIn": "passkey"`): the sign-in page asks for a passkey, with Face ID, Touch ID or a PIN required, and never accepts a password. Each challenge works once, for 5 minutes, only in the browser that asked for it and only on `publicUrl`. Passkeys are verified with [SimpleWebAuthn](https://simplewebauthn.dev), pinned to an exact version. A passkey can only be added with a one-time link from `npm run passkeys -- add`, which needs a shell on the server's computer. Ten failed checks block an address for 15 minutes. `passkeys.json` holds public keys only, and only hashes of unused links.
+- **Passwords** (`"signIn": "password"`): five wrong passwords block an address for 15 minutes, and 50 in an hour block all new sign-ins. Clients that are already signed in are not affected.
+- **Tokens**: access tokens last an hour. Refresh tokens rotate and expire after 180 days without use. Only hashes are stored, in `tokens.json`. With passkeys, each grant records the passkey that approved it.
+- **Revoking access**: with passkeys, `npm run passkeys -- remove <id>` stops every app that passkey approved, straight away, without a restart. With a password, change `password` in `config.json` and restart; every client has to sign in again.
+- **What a passkey doesn't cover**: the server still signs in to your mail provider with the app-specific password in `config.json`, and apps you approved keep their tokens until you revoke them. Anyone with a shell on the server's computer can read both.
 - **Network**: the server speaks plain HTTP and listens on `127.0.0.1`. Put a tunnel or reverse proxy that provides HTTPS in front of it.
 - **Mail servers**: connections must be encrypted. With `"secure": false`, STARTTLS is required unless the host is this computer.
 - **Attachments**: saved only inside `attachmentsDirectory`, never over an existing file.

@@ -15,6 +15,8 @@ interface TokenRecord {
   clientId: string;
   expires: number;
   rotatedAt?: number;
+  /** The passkey that approved this grant, when passkeys are in use */
+  credentialId?: string;
 }
 
 interface TokenFile {
@@ -22,6 +24,14 @@ interface TokenFile {
   passwordSalt: string;
   passwordHash: string;
   tokens: TokenRecord[];
+}
+
+export interface TokenStoreOptions {
+  /**
+   * With passkeys, every grant records the passkey that approved it and stops
+   * working as soon as that passkey is removed. Grants without one are refused.
+   */
+  isCredentialActive?: (credentialId: string) => boolean;
 }
 
 export interface IssuedTokens {
@@ -49,6 +59,7 @@ export class TokenStore {
     private readonly file: string,
     password: string,
     private readonly now: () => number = Date.now,
+    private readonly options: TokenStoreOptions = {},
   ) {
     if (this.load(password)) return;
     // No file, an old-format file holding plaintext tokens, or a changed
@@ -59,17 +70,20 @@ export class TokenStore {
     this.save();
   }
 
-  issue(clientId: string, grantId: string = randomUUID()): IssuedTokens {
+  issue(clientId: string, grantId: string = randomUUID(), credentialId?: string): IssuedTokens {
+    if (this.options.isCredentialActive && (credentialId === undefined || !this.options.isCredentialActive(credentialId))) {
+      throw new Error("Tokens can only be issued for an active passkey");
+    }
     this.prune();
-    const accessToken = this.add("access", clientId, grantId, ACCESS_TTL_MS);
-    const refreshToken = this.add("refresh", clientId, grantId, REFRESH_TTL_MS);
+    const accessToken = this.add("access", clientId, grantId, ACCESS_TTL_MS, credentialId);
+    const refreshToken = this.add("refresh", clientId, grantId, REFRESH_TTL_MS, credentialId);
     this.save();
     return { accessToken, refreshToken, expiresInSeconds: ACCESS_TTL_MS / 1000 };
   }
 
   isValidAccessToken(token: string): boolean {
     const record = this.tokens.get(hashToken(token));
-    return record?.type === "access" && this.now() < record.expires;
+    return record?.type === "access" && this.now() < record.expires && this.credentialActive(record);
   }
 
   /** Exchange a refresh token for a new pair, or return null if it isn't valid. */
@@ -77,6 +91,10 @@ export class TokenStore {
     const record = this.tokens.get(hashToken(token));
     if (record?.type !== "refresh" || this.now() >= record.expires) return null;
     if (clientId !== undefined && clientId !== record.clientId) return null;
+    if (!this.credentialActive(record)) {
+      this.revokeGrant(record.grantId);
+      return null;
+    }
 
     if (record.rotatedAt === undefined) {
       record.rotatedAt = this.now();
@@ -85,7 +103,13 @@ export class TokenStore {
       this.revokeGrant(record.grantId);
       return null;
     }
-    return this.issue(record.clientId, record.grantId);
+    return this.issue(record.clientId, record.grantId, record.credentialId);
+  }
+
+  private credentialActive(record: TokenRecord): boolean {
+    const check = this.options.isCredentialActive;
+    if (!check) return true;
+    return record.credentialId !== undefined && check(record.credentialId);
   }
 
   private revokeGrant(grantId: string): void {
@@ -95,16 +119,29 @@ export class TokenStore {
     this.save();
   }
 
-  private add(type: TokenRecord["type"], clientId: string, grantId: string, ttl: number): string {
+  private add(
+    type: TokenRecord["type"],
+    clientId: string,
+    grantId: string,
+    ttl: number,
+    credentialId?: string,
+  ): string {
     const token = randomBytes(32).toString("hex");
     const hash = hashToken(token);
-    this.tokens.set(hash, { hash, type, grantId, clientId, expires: this.now() + ttl });
+    this.tokens.set(hash, {
+      hash,
+      type,
+      grantId,
+      clientId,
+      expires: this.now() + ttl,
+      ...(credentialId !== undefined ? { credentialId } : {}),
+    });
     return token;
   }
 
   private prune(): void {
     for (const [hash, record] of this.tokens) {
-      if (this.now() >= record.expires) this.tokens.delete(hash);
+      if (this.now() >= record.expires || !this.credentialActive(record)) this.tokens.delete(hash);
     }
   }
 

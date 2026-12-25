@@ -1,8 +1,20 @@
 import { isIPv6 } from "node:net";
 
-const PER_CLIENT = { max: 5, windowMs: 15 * 60 * 1000 };
-// Backstop for guessing spread over many addresses.
-const GLOBAL = { max: 50, windowMs: 60 * 60 * 1000 };
+export interface Limit {
+  max: number;
+  windowMs: number;
+}
+
+export interface Limits {
+  perClient: Limit;
+  /** Backstop for guessing spread over many addresses. Leave out for none. */
+  global?: Limit;
+}
+
+const PASSWORD_LIMITS: Limits = {
+  perClient: { max: 5, windowMs: 15 * 60 * 1000 },
+  global: { max: 50, windowMs: 60 * 60 * 1000 },
+};
 
 interface Counter {
   count: number;
@@ -21,30 +33,40 @@ function clientKey(ip: string): string {
   return [...left, ...Array<string>(zeros).fill("0"), ...right].slice(0, 4).join(":");
 }
 
-/** Limits wrong password attempts. Clients that already hold a token are unaffected. */
+/**
+ * Counts attempts per client address, by default wrong passwords. Clients that
+ * already hold a token are unaffected.
+ */
 export class LoginLimiter {
   private readonly clients = new Map<string, Counter>();
   private global: Counter = { count: 0, resetAt: 0 };
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly limits: Limits = PASSWORD_LIMITS,
+  ) {}
 
   isBlocked(ip: string): boolean {
     this.expire();
+    const { perClient, global } = this.limits;
     return (
-      this.global.count >= GLOBAL.max ||
-      (this.clients.get(clientKey(ip))?.count ?? 0) >= PER_CLIENT.max
+      (global !== undefined && this.global.count >= global.max) ||
+      (this.clients.get(clientKey(ip))?.count ?? 0) >= perClient.max
     );
   }
 
   recordFailure(ip: string): void {
     this.expire();
-    if (this.global.count === 0) this.global.resetAt = this.now() + GLOBAL.windowMs;
-    this.global.count++;
+    const { perClient, global } = this.limits;
+    if (global) {
+      if (this.global.count === 0) this.global.resetAt = this.now() + global.windowMs;
+      this.global.count++;
+    }
 
     const key = clientKey(ip);
     const counter = this.clients.get(key);
     if (counter) counter.count++;
-    else this.clients.set(key, { count: 1, resetAt: this.now() + PER_CLIENT.windowMs });
+    else this.clients.set(key, { count: 1, resetAt: this.now() + perClient.windowMs });
   }
 
   recordSuccess(ip: string): void {

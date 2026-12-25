@@ -3,6 +3,7 @@ import express, { type ErrorRequestHandler, type Express, type Request, type Res
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Config } from "./config.js";
 import { createOAuth } from "./oauth.js";
+import type { PasskeyStore } from "./passkeys.js";
 import { createServer } from "./server.js";
 import type { SessionStore } from "./sessions.js";
 import type { TokenStore } from "./tokens.js";
@@ -12,6 +13,7 @@ export function createApp(
   sessions: SessionStore,
   tokens: TokenStore,
   now: () => number = Date.now,
+  passkeys?: PasskeyStore,
 ): Express {
   const app = express();
   app.disable("x-powered-by");
@@ -29,7 +31,7 @@ export function createApp(
     next();
   });
 
-  const { router, requireToken } = createOAuth(config, tokens, now);
+  const { router, requireToken } = createOAuth(config, tokens, now, passkeys);
   app.use(router);
 
   // --- MCP endpoints ---

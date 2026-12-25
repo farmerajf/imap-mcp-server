@@ -118,6 +118,33 @@ describe("loadConfig — http mode (no --stdio flag)", () => {
   });
 });
 
+describe("loadConfig — signIn", () => {
+  const load = (config: object) => {
+    mockedExists.mockReturnValue(true);
+    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, ...config }));
+    return loadConfig();
+  };
+
+  it("keeps password sign-in unless told otherwise", () => {
+    expect(load({ password: "secret" }).signIn).toBe("password");
+  });
+
+  it("needs no password with passkeys", () => {
+    const cfg = load({ signIn: "passkey", publicUrl: "https://imap.example.com" });
+    expect(cfg.signIn).toBe("passkey");
+  });
+
+  it("needs the server's https address with passkeys", () => {
+    expect(() => load({ signIn: "passkey" })).toThrow("publicUrl");
+    expect(() => load({ signIn: "passkey", publicUrl: "http://imap.example.com" })).toThrow("https");
+    expect(() => load({ signIn: "passkey", publicUrl: "https://user:pw@imap.example.com" })).toThrow("https");
+  });
+
+  it("rejects an unknown sign-in method", () => {
+    expect(() => load({ signIn: "magic", password: "secret" })).toThrow("signIn");
+  });
+});
+
 describe("loadConfig — maxSendsPerHour", () => {
   const load = (maxSendsPerHour?: unknown) => {
     mockedExists.mockReturnValue(true);

@@ -2,6 +2,9 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import express, { type Request, type RequestHandler, type Response, type Router } from "express";
 import type { Config } from "./config.js";
 import { LoginLimiter } from "./login-limiter.js";
+import { describeDestination, escapeHtml, LOOPBACK_HOSTS, PAGE_STYLES, PAGE_STYLES_HASH } from "./pages.js";
+import { createPasskeyRouter, renderPasskeySignInPage } from "./passkey-auth.js";
+import type { PasskeyStore } from "./passkeys.js";
 import type { TokenStore } from "./tokens.js";
 
 const CODE_TTL_MS = 5 * 60 * 1000;
@@ -15,7 +18,6 @@ const HOSTED_REDIRECT_URIS = [
   "https://chatgpt.com/connector_platform_oauth_redirect",
 ];
 const CHATGPT_CONNECTOR_REDIRECT = /^https:\/\/chatgpt\.com\/connector\/oauth\/[A-Za-z0-9_-]+$/;
-const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
 function isLoopbackRedirect(uri: string): boolean {
   if (!URL.canParse(uri)) return false;
@@ -39,14 +41,6 @@ export function isAllowedRedirectUri(uri: string, extra: string[] = []): boolean
   );
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
 
 /** Hashing first gives equal lengths, which timingSafeEqual needs. */
 function secretsMatch(a: string, b: string): boolean {
@@ -55,7 +49,7 @@ function secretsMatch(a: string, b: string): boolean {
 }
 
 /** Read string parameters, ignoring anything a client sent as an array or object. */
-function stringParams(source: unknown): Record<string, string | undefined> {
+export function stringParams(source: unknown): Record<string, string | undefined> {
   if (!source || typeof source !== "object") return {};
   return Object.fromEntries(
     Object.entries(source).filter(([, value]) => typeof value === "string"),
@@ -69,37 +63,50 @@ export function externalBase(req: Request, config: Config): string {
   return `${req.protocol}://${host}`;
 }
 
-const PAGE_STYLES = `
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-           background: #f5f5f5; display: flex; align-items: center;
-           justify-content: center; min-height: 100vh; }
-    .card { background: white; border-radius: 12px; padding: 2rem;
-            box-shadow: 0 4px 24px rgba(0,0,0,.08); width: 100%; max-width: 360px; }
-    h1 { font-size: 1.2rem; margin-bottom: .25rem; }
-    p  { font-size: .875rem; color: #666; margin-bottom: 1.5rem; }
-    strong { color: #111; overflow-wrap: anywhere; }
-    label { display: block; font-size: .875rem; font-weight: 500; margin-bottom: .4rem; }
-    input[type=password] { width: 100%; padding: .6rem .8rem; border: 1px solid #ddd;
-                           border-radius: 8px; font-size: 1rem; outline: none; }
-    input[type=password]:focus { border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99,102,241,.15); }
-    .error { color: #dc2626; font-size: .875rem; margin-bottom: 1rem; }
-    button { width: 100%; margin-top: 1rem; padding: .65rem; background: #6366f1;
-             color: white; border: none; border-radius: 8px; font-size: 1rem;
-             cursor: pointer; font-weight: 500; }
-    button:hover { background: #4f46e5; }`;
-const PAGE_STYLES_HASH = createHash("sha256").update(PAGE_STYLES).digest("base64");
 
-interface AuthorizeParams {
+export interface AuthorizeParams {
   redirectUri: string;
   state: string;
   codeChallenge: string;
   clientId: string;
 }
 
+
+export type AuthorizeCheck =
+  | { ok: true; params: AuthorizeParams }
+  | { ok: false; status: number; message: string };
+
+/** Validate an authorization request's parameters, without answering it. */
+export function checkAuthorizeParams(source: unknown, extraRedirectUris: string[] = []): AuthorizeCheck {
+  const params = stringParams(source);
+  const redirectUri = params.redirect_uri ?? "";
+  const codeChallenge = params.code_challenge ?? "";
+  // Never redirect to an unverified address, not even to report an error
+  if (!isAllowedRedirectUri(redirectUri, extraRedirectUris)) {
+    console.warn("[oauth] Rejected authorization: redirect URI is not allowed");
+    return {
+      ok: false,
+      status: 400,
+      message: "This redirect_uri is not allowed. If you trust it, add it to allowedRedirectUris in config.json.",
+    };
+  }
+  if (
+    !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge) ||
+    (params.code_challenge_method ?? "S256") !== "S256" ||
+    (params.response_type ?? "code") !== "code" ||
+    (params.state ?? "").length > 1024 ||
+    (params.client_id ?? "").length > 256
+  ) {
+    return { ok: false, status: 400, message: "Missing or invalid parameters" };
+  }
+  return {
+    ok: true,
+    params: { redirectUri, codeChallenge, state: params.state ?? "", clientId: params.client_id ?? "" },
+  };
+}
+
 function renderAuthPage(params: AuthorizeParams, error?: string): string {
-  const { host, hostname } = new URL(params.redirectUri);
-  const destination = LOOPBACK_HOSTS.includes(hostname) ? `an app on this device (${host})` : host;
+  const destination = describeDestination(params.redirectUri);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -132,16 +139,47 @@ interface PendingCode {
   redirectUri: string;
   clientId: string;
   expires: number;
+  /** The passkey that approved the request, when passkeys are in use */
+  credentialId?: string;
 }
+
+// Unredeemed codes are dropped once there are this many, oldest first, so
+// sign-ins that are never finished can't use up memory.
+const MAX_PENDING_CODES = 100;
 
 export function createOAuth(
   config: Config,
   tokens: TokenStore,
   now: () => number = Date.now,
+  passkeys?: PasskeyStore,
 ): { router: Router; requireToken: RequestHandler } {
+  const usePasskeys = config.signIn === "passkey";
+  if (usePasskeys && !passkeys) throw new Error("Passkey sign-in needs a passkey store");
   const pendingCodes = new Map<string, PendingCode>();
   const limiter = new LoginLimiter(now);
   const router = express.Router();
+
+  /** Make a single-use authorization code and return the address to send the browser to. */
+  function issueCode(params: AuthorizeParams, credentialId?: string): string {
+    for (const [key, pending] of pendingCodes) {
+      if (now() >= pending.expires) pendingCodes.delete(key);
+    }
+    while (pendingCodes.size >= MAX_PENDING_CODES) {
+      pendingCodes.delete(pendingCodes.keys().next().value!);
+    }
+    const code = randomBytes(32).toString("hex");
+    pendingCodes.set(code, {
+      codeChallenge: params.codeChallenge,
+      redirectUri: params.redirectUri,
+      clientId: params.clientId,
+      expires: now() + CODE_TTL_MS,
+      ...(credentialId !== undefined ? { credentialId } : {}),
+    });
+    const dest = new URL(params.redirectUri);
+    dest.searchParams.set("code", code);
+    if (params.state) dest.searchParams.set("state", params.state);
+    return dest.toString();
+  }
 
   // --- Discovery ---
 
@@ -202,26 +240,10 @@ export function createOAuth(
 
   /** Validate the request, answering it with an error and returning null if it's bad. */
   function readAuthorizeParams(source: unknown, res: Response): AuthorizeParams | null {
-    const params = stringParams(source);
-    const redirectUri = params.redirect_uri ?? "";
-    const codeChallenge = params.code_challenge ?? "";
-    // Never redirect to an unverified address, not even to report an error
-    if (!isAllowedRedirectUri(redirectUri, config.allowedRedirectUris)) {
-      console.warn("[oauth] Rejected authorization: redirect URI is not allowed");
-      res.status(400).type("text/plain").send(
-        "This redirect_uri is not allowed. If you trust it, add it to allowedRedirectUris in config.json.",
-      );
-      return null;
-    }
-    if (
-      !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge) ||
-      (params.code_challenge_method ?? "S256") !== "S256" ||
-      (params.response_type ?? "code") !== "code"
-    ) {
-      res.status(400).type("text/plain").send("Missing or invalid parameters");
-      return null;
-    }
-    return { redirectUri, codeChallenge, state: params.state ?? "", clientId: params.client_id ?? "" };
+    const check = checkAuthorizeParams(source, config.allowedRedirectUris);
+    if (check.ok) return check.params;
+    res.status(check.status).type("text/plain").send(check.message);
+    return null;
   }
 
   function sendAuthPage(res: Response, status: number, params: AuthorizeParams, error?: string) {
@@ -237,10 +259,19 @@ export function createOAuth(
 
   router.get("/oauth/authorize", (req, res) => {
     const params = readAuthorizeParams(req.query, res);
-    if (params) sendAuthPage(res, 200, params);
+    if (!params) return;
+    if (!usePasskeys) return void sendAuthPage(res, 200, params);
+    const page = renderPasskeySignInPage(params, passkeys!.count > 0);
+    res.status(200).set("Content-Security-Policy", page.csp).type("html").send(page.html);
   });
 
   router.post("/oauth/authorize", (req, res) => {
+    if (usePasskeys) {
+      // Never accept a password when passkeys are on, even a correct one
+      console.warn(`[oauth] Refused a password sign-in from ${req.ip}: passkeys are required`);
+      res.status(403).type("text/plain").send("Password sign-in is turned off. Sign in with a passkey.");
+      return;
+    }
     const params = readAuthorizeParams(req.body, res);
     if (!params) return;
 
@@ -259,23 +290,23 @@ export function createOAuth(
     }
     limiter.recordSuccess(ip);
 
-    for (const [key, pending] of pendingCodes) {
-      if (now() >= pending.expires) pendingCodes.delete(key);
-    }
-    const code = randomBytes(32).toString("hex");
-    pendingCodes.set(code, {
-      codeChallenge: params.codeChallenge,
-      redirectUri: params.redirectUri,
-      clientId: params.clientId,
-      expires: now() + CODE_TTL_MS,
-    });
-
-    const dest = new URL(params.redirectUri);
-    dest.searchParams.set("code", code);
-    if (params.state) dest.searchParams.set("state", params.state);
-    console.log(`[oauth] Password accepted from ${ip}, redirecting to ${dest.host}`);
-    res.redirect(dest.toString());
+    const dest = issueCode(params);
+    console.log(`[oauth] Password accepted from ${ip}, redirecting to ${new URL(dest).host}`);
+    res.redirect(dest);
   });
+
+  if (passkeys) {
+    router.use(
+      createPasskeyRouter({
+        config,
+        store: passkeys,
+        now,
+        signInEnabled: usePasskeys,
+        checkAuthorize: (source) => checkAuthorizeParams(source, config.allowedRedirectUris),
+        issueCode,
+      }),
+    );
+  }
 
   // --- Token endpoint ---
 
@@ -300,7 +331,11 @@ export function createOAuth(
         console.warn("[oauth] Rejected authorization code");
         return void invalidGrant();
       }
-      issued = tokens.issue(pending.clientId);
+      if (usePasskeys && (pending.credentialId === undefined || !passkeys!.has(pending.credentialId))) {
+        console.warn("[oauth] Rejected authorization code: its passkey was removed");
+        return void invalidGrant();
+      }
+      issued = tokens.issue(pending.clientId, undefined, pending.credentialId);
     } else if (params.grant_type === "refresh_token") {
       issued = tokens.refresh(params.refresh_token ?? "", params.client_id);
       if (!issued) return void invalidGrant();

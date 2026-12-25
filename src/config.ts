@@ -4,6 +4,9 @@ import { join, resolve } from "path";
 
 export type TransportMode = "stdio" | "http";
 
+/** How people prove who they are on the HTTP sign-in page. */
+export type SignInMethod = "passkey" | "password";
+
 export interface SmtpConfig {
   host: string;
   port: number;
@@ -39,6 +42,12 @@ export interface Config {
    * speaks plain HTTP, so don't expose it directly to a network you don't trust.
    */
   host: string;
+  /**
+   * "passkey" turns password sign-in off: only a passkey added with
+   * `npm run passkeys -- add` can give a client access. Defaults to "password".
+   */
+  signIn?: SignInMethod;
+  /** Sign-in password. Only used, and only required, when signIn is "password". */
   password: string;
   /** Public origin, e.g. "https://imap-mcp.example.com". Otherwise taken from each request. */
   publicUrl?: string;
@@ -105,11 +114,22 @@ function applyDefaults(config: Partial<Config>): Config {
     if (typeof config.port !== "number" || config.port <= 0) {
       throw new Error("Config must have a valid port number for HTTP mode");
     }
-    if (typeof config.password !== "string" || config.password.length === 0) {
-      throw new Error("Config must have a non-empty password for HTTP mode");
+    if (config.signIn !== undefined && config.signIn !== "passkey" && config.signIn !== "password") {
+      throw new Error('Config signIn must be "passkey" or "password"');
     }
     if (config.publicUrl !== undefined && !URL.canParse(config.publicUrl)) {
       throw new Error("Config publicUrl must be a full URL, e.g. https://imap-mcp.example.com");
+    }
+    if (config.signIn === "passkey") {
+      // Passkeys are bound to one site, so the server has to know its own
+      // address rather than trust each request's Host header.
+      if (config.publicUrl === undefined || !isPasskeyOrigin(config.publicUrl)) {
+        throw new Error(
+          "Passkey sign-in needs publicUrl set to the server's https address, e.g. https://imap-mcp.example.com",
+        );
+      }
+    } else if (typeof config.password !== "string" || config.password.length === 0) {
+      throw new Error("Config must have a non-empty password for HTTP mode");
     }
   }
 
@@ -122,6 +142,7 @@ function applyDefaults(config: Partial<Config>): Config {
     transport,
     port: config.port || 0,
     host: config.host || "127.0.0.1",
+    signIn: config.signIn ?? "password",
     password: config.password || "",
     publicUrl: config.publicUrl,
     allowedRedirectUris: config.allowedRedirectUris,
@@ -138,4 +159,15 @@ function applyDefaults(config: Partial<Config>): Config {
       "Spam",
     ],
   };
+}
+
+/**
+ * Browsers only allow passkeys on https sites, and on localhost for testing.
+ * The address must be a bare origin, since passkeys belong to the host name.
+ */
+export function isPasskeyOrigin(publicUrl: string): boolean {
+  if (!URL.canParse(publicUrl)) return false;
+  const url = new URL(publicUrl);
+  const local = url.protocol === "http:" && url.hostname === "localhost";
+  return (url.protocol === "https:" || local) && !url.username && !url.password;
 }
