@@ -27,9 +27,9 @@ HTTP mode requires `port`, plus either `"signIn": "passkey"` with an https `publ
 ## Architecture
 
 - **Entry point**: `src/index.ts` — transport selection and startup
-- **HTTP app**: `src/http.ts` — Express app: security headers, `/mcp` routes, error handling
+- **HTTP app**: `src/http.ts` — Express app: security headers, `/mcp` routes (also served at `/`), error handling
 - **OAuth**: `src/oauth.ts` — sign-in flow and token check; `src/tokens.ts` — hashed token storage; `src/login-limiter.ts` — per-address attempt limits; `src/pages.ts` — shared sign-in page bits
-- **Passkeys**: `src/passkey-auth.ts` — WebAuthn sign-in and enrollment routes (SimpleWebAuthn); `src/passkeys.ts` — `passkeys.json`, re-read on every use so CLI changes apply at once; `src/passkeys-cli.ts` — `npm run passkeys -- add|list|remove`
+- **Passkeys**: `src/passkey-auth.ts` — WebAuthn sign-in and enrollment routes (SimpleWebAuthn); `src/passkeys.ts` — `passkeys.json`, re-read on every use so CLI changes apply at once, and changed only under `passkeys.json.lock`; `src/passkeys-cli.ts` — `npm run passkeys -- add|list|remove`
 - **Config**: `src/config.ts` — loads config.json, validates per transport mode
 - **Server**: `src/server.ts` — registers all MCP tools with Zod schemas
 - **IMAP layer**: `src/imap/` — direct IMAP via imapflow, no Mail.app required

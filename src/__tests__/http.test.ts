@@ -98,8 +98,8 @@ async function getTokens() {
   return (await res.json()) as { access_token: string; refresh_token: string; expires_in: number };
 }
 
-function initialize(token?: string) {
-  return fetch(`${base}/mcp`, {
+function initialize(token?: string, path = "/mcp") {
+  return fetch(`${base}${path}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -268,6 +268,24 @@ describe("token endpoint", () => {
 });
 
 describe("MCP endpoint", () => {
+  it("needs a token on the root address too, for every method", async () => {
+    for (const path of ["/", "/mcp"]) {
+      for (const method of ["POST", "GET", "DELETE"]) {
+        expect((await fetch(base + path, { method })).status, `${method} ${path}`).toBe(401);
+      }
+    }
+  });
+
+  it("serves the root address and /mcp from the same sessions", async () => {
+    const { access_token } = await getTokens();
+    const res = await initialize(access_token, "/");
+    expect(res.status).toBe(200);
+    await res.text();
+    const headers = { Authorization: `Bearer ${access_token}`, "Mcp-Session-Id": res.headers.get("mcp-session-id")! };
+    expect((await fetch(`${base}/mcp`, { method: "DELETE", headers })).status).toBe(200);
+    expect((await fetch(`${base}/`, { method: "DELETE", headers })).status).toBe(400);
+  });
+
   it("rejects missing, wrong and refresh tokens", async () => {
     const { refresh_token } = await getTokens();
     for (const token of [undefined, "wrong", refresh_token]) {

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 
 /** Relative to the working directory, like tokens.json */
 export const PASSKEYS_FILE = "./passkeys.json";
@@ -11,6 +11,10 @@ export const PASSKEY_TOKEN_BINDING = "passkey sign-in";
 export const MAX_PASSKEYS = 10;
 export const ENROLLMENT_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_ENROLLMENTS = 5;
+const LOCK_WAIT_MS = 2000;
+const LOCK_RETRY_MS = 10;
+// Changes take a few milliseconds, so an older lock was left by a crash
+const LOCK_STALE_MS = 10 * 1000;
 
 export interface StoredPasskey {
   /** Credential ID, base64url */
@@ -73,6 +77,9 @@ function validFile(data: unknown): data is PasskeyFile {
  * restart. (Caching by modification time could miss a change made in the same
  * millisecond, and a missed removal would leave a passkey working.)
  *
+ * Every change holds a lock file while it reads, edits and writes. Without it,
+ * a sign-in finishing during a removal could write the removed passkey back.
+ *
  * A file that exists but can't be read is an error, never an empty list, so
  * a damaged file can't be silently replaced.
  */
@@ -116,6 +123,10 @@ export class PasskeyStore {
 
   /** Make a one-time token that lets one new passkey be added. */
   createEnrollment(name: string): { token: string; expires: number } {
+    return this.locked(() => this.createEnrollmentLocked(name));
+  }
+
+  private createEnrollmentLocked(name: string): { token: string; expires: number } {
     this.reload();
     this.pruneEnrollments();
     if (this.data.enrollments.length >= MAX_PENDING_ENROLLMENTS) {
@@ -146,6 +157,13 @@ export class PasskeyStore {
     enrollmentHash: string,
     passkey: Omit<StoredPasskey, "createdAt" | "name">,
   ): "added" | "enrollment-used" | "full" | "duplicate" {
+    return this.locked(() => this.addPasskeyLocked(enrollmentHash, passkey));
+  }
+
+  private addPasskeyLocked(
+    enrollmentHash: string,
+    passkey: Omit<StoredPasskey, "createdAt" | "name">,
+  ): "added" | "enrollment-used" | "full" | "duplicate" {
     this.reload();
     const index = this.data.enrollments.findIndex(
       (e) => e.hash === enrollmentHash && this.now() < e.expires,
@@ -170,22 +188,52 @@ export class PasskeyStore {
 
   /** Record a sign-in. Fails if the counter moved since it was read, which means a race or a replay. */
   recordUse(id: string, expectedCounter: number, newCounter: number): boolean {
-    this.reload();
-    const passkey = this.data.passkeys.find((p) => p.id === id);
-    if (!passkey || passkey.counter !== expectedCounter) return false;
-    passkey.counter = newCounter;
-    passkey.lastUsedAt = this.now();
-    this.save();
-    return true;
+    return this.locked(() => {
+      this.reload();
+      const passkey = this.data.passkeys.find((p) => p.id === id);
+      if (!passkey || passkey.counter !== expectedCounter) return false;
+      passkey.counter = newCounter;
+      passkey.lastUsedAt = this.now();
+      this.save();
+      return true;
+    });
   }
 
   remove(id: string): boolean {
-    this.reload();
-    const before = this.data.passkeys.length;
-    this.data.passkeys = this.data.passkeys.filter((p) => p.id !== id);
-    if (this.data.passkeys.length === before) return false;
-    this.save();
-    return true;
+    return this.locked(() => {
+      this.reload();
+      const before = this.data.passkeys.length;
+      this.data.passkeys = this.data.passkeys.filter((p) => p.id !== id);
+      if (this.data.passkeys.length === before) return false;
+      this.save();
+      return true;
+    });
+  }
+
+  /** Run a change while no other process can make one. Refuses if it can't get the lock. */
+  private locked<T>(change: () => T): T {
+    const lock = `${this.file}.lock`;
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        closeSync(openSync(lock, "wx", 0o600));
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
+      const madeAt = statSync(lock, { throwIfNoEntry: false })?.mtimeMs;
+      if (madeAt !== undefined && Date.now() - madeAt > LOCK_STALE_MS) {
+        rmSync(lock, { force: true });
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error(`[passkeys] ${this.file} is busy. Try again.`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_RETRY_MS);
+    }
+    try {
+      return change();
+    } finally {
+      rmSync(lock, { force: true });
+    }
   }
 
   private empty(): PasskeyFile {

@@ -288,6 +288,13 @@ describe("signing in with a passkey", () => {
     expect(csp).toContain("frame-ancestors 'none'");
   });
 
+  it("lets its pages send their real origin, which the passkey routes check", async () => {
+    for (const path of [`/oauth/authorize?${new URLSearchParams(authorizeParams)}`, "/oauth/passkey/enroll"]) {
+      const res = await fetch(`${base}${path}`);
+      expect(res.headers.get("referrer-policy")).toBe("same-origin");
+    }
+  });
+
   it("says how to add a passkey when there are none", async () => {
     const res = await fetch(`${base}/oauth/authorize?${new URLSearchParams(authorizeParams)}`);
     expect(await res.text()).toContain("npm run passkeys -- add");

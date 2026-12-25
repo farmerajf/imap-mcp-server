@@ -12,7 +12,7 @@ import { decodeAttestationObject, isoBase64URL } from "@simplewebauthn/server/he
 import { isPasskeyOrigin, type Config } from "./config.js";
 import { LoginLimiter } from "./login-limiter.js";
 import type { AuthorizeCheck, AuthorizeParams } from "./oauth.js";
-import { describeDestination, escapeHtml, PAGE_STYLES, PAGE_STYLES_HASH } from "./pages.js";
+import { describeDestination, escapeHtml, PAGE_STYLES, PAGE_STYLES_HASH, SCRIPTED_PAGE_REFERRER_POLICY } from "./pages.js";
 import { MAX_PASSKEYS, type PasskeyStore } from "./passkeys.js";
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -383,7 +383,11 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
 
   router.get("/oauth/passkey/enroll", (_req, res) => {
     const page = renderEnrollPage();
-    res.status(200).set("Content-Security-Policy", page.csp).type("html").send(page.html);
+    res
+      .status(200)
+      .set({ "Content-Security-Policy": page.csp, "Referrer-Policy": SCRIPTED_PAGE_REFERRER_POLICY })
+      .type("html")
+      .send(page.html);
   });
 
   router.post("/oauth/passkey/enroll/options", async (req, res) => {

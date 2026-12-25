@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import express, { type Request, type RequestHandler, type Response, type Router } from "express";
 import type { Config } from "./config.js";
 import { LoginLimiter } from "./login-limiter.js";
-import { describeDestination, escapeHtml, LOOPBACK_HOSTS, PAGE_STYLES, PAGE_STYLES_HASH } from "./pages.js";
+import { describeDestination, escapeHtml, LOOPBACK_HOSTS, PAGE_STYLES, PAGE_STYLES_HASH, SCRIPTED_PAGE_REFERRER_POLICY } from "./pages.js";
 import { createPasskeyRouter, renderPasskeySignInPage } from "./passkey-auth.js";
 import type { PasskeyStore } from "./passkeys.js";
 import type { TokenStore } from "./tokens.js";
@@ -262,7 +262,11 @@ export function createOAuth(
     if (!params) return;
     if (!usePasskeys) return void sendAuthPage(res, 200, params);
     const page = renderPasskeySignInPage(params, passkeys!.count > 0);
-    res.status(200).set("Content-Security-Policy", page.csp).type("html").send(page.html);
+    res
+      .status(200)
+      .set({ "Content-Security-Policy": page.csp, "Referrer-Policy": SCRIPTED_PAGE_REFERRER_POLICY })
+      .type("html")
+      .send(page.html);
   });
 
   router.post("/oauth/authorize", (req, res) => {

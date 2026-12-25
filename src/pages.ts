@@ -41,3 +41,10 @@ export const PAGE_STYLES = `
     button:disabled { opacity: .6; cursor: default; }
     .status { font-size: .875rem; color: #444; margin: 1rem 0 0; }`;
 export const PAGE_STYLES_HASH = createHash("sha256").update(PAGE_STYLES).digest("base64");
+
+/**
+ * For pages whose scripts post back here. The site-wide "no-referrer" can make
+ * a browser send "Origin: null" on those posts, which the passkey routes
+ * refuse. "same-origin" still tells other sites nothing.
+ */
+export const SCRIPTED_PAGE_REFERRER_POLICY = "same-origin";

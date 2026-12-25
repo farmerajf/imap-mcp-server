@@ -61,7 +61,7 @@ Claude Desktop config (`claude_desktop_config.json`):
 npm start
 ```
 
-Starts an HTTP server with Streamable HTTP transport. Endpoint: `http://localhost:{port}/mcp`. Clients sign in with OAuth, approved with a passkey (recommended) or the `password` from `config.json`. See [Security](#security).
+Starts an HTTP server with Streamable HTTP transport. Endpoint: `http://localhost:{port}/mcp`, or the same address without `/mcp`. Clients sign in with OAuth, approved with a passkey (recommended) or the `password` from `config.json`. See [Security](#security).
 
 ### Signing in with a passkey
 

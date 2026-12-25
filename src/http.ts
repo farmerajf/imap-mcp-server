@@ -36,7 +36,11 @@ export function createApp(
 
   // --- MCP endpoints ---
 
-  app.post("/mcp", requireToken, express.json(), async (req: Request, res: Response) => {
+  // Some clients connect to the root address, so it answers like /mcp: same
+  // token check, same sessions.
+  const mcpPaths = ["/", "/mcp"];
+
+  app.post(mcpPaths, requireToken, express.json(), async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     console.log(`[http] POST /mcp session=${sessionId ?? "none"} (active: ${sessions.size})`);
 
@@ -74,7 +78,7 @@ export function createApp(
     }
   });
 
-  app.get("/mcp", requireToken, async (req: Request, res: Response) => {
+  app.get(mcpPaths, requireToken, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     console.log(`[http] GET /mcp session=${sessionId ?? "none"}`);
     if (!sessionId || !sessions.has(sessionId)) {
@@ -85,7 +89,7 @@ export function createApp(
     await sessions.handle(sessionId, req, res);
   });
 
-  app.delete("/mcp", requireToken, async (req: Request, res: Response) => {
+  app.delete(mcpPaths, requireToken, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     console.log(`[http] DELETE /mcp session=${sessionId ?? "none"}`);
     if (!sessionId || !sessions.has(sessionId)) {

@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -69,6 +70,33 @@ describe("PasskeyStore", () => {
     const cli = open();
     expect(cli.remove("a")).toBe(true);
     expect(server.has("a")).toBe(false);
+  });
+
+  it("waits for a change another process is making, so a removal can't be undone", async () => {
+    const store = open();
+    addWithLink(store, "a");
+    // The other process holds the lock, removes the passkey, then lets go
+    const emptied = JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), passkeys: [] });
+    const script = `const fs = require("fs"); const [file, data] = process.argv.slice(1);
+      fs.writeFileSync(file + ".lock", "", { flag: "wx" }); console.log("locked");
+      setTimeout(() => { fs.writeFileSync(file, data); fs.rmSync(file + ".lock"); }, 300);`;
+    const other = spawn(process.execPath, ["-e", script, file, emptied]);
+    await new Promise((resolve) => other.stdout.once("data", resolve));
+    expect(store.recordUse("a", 0, 1)).toBe(false);
+    expect(store.has("a")).toBe(false);
+    expect(existsSync(`${file}.lock`)).toBe(false);
+  });
+
+  it("refuses a change it can't get the lock for, and clears a lock left by a crash", () => {
+    const store = open();
+    addWithLink(store, "a");
+    writeFileSync(`${file}.lock`, "");
+    expect(() => store.remove("a")).toThrow("busy");
+    expect(store.has("a")).toBe(true);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(`${file}.lock`, old, old);
+    expect(store.remove("a")).toBe(true);
+    expect(existsSync(`${file}.lock`)).toBe(false);
   });
 
   it("records a sign-in only if the counter hasn't moved", () => {
