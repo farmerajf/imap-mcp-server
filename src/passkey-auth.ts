@@ -213,9 +213,11 @@ const isB64url = (v: unknown, max = 4096): v is string =>
 
 /** Check the shape before any parsing library sees it. */
 function credentialShape(body: unknown, fields: string[]): body is { id: string; rawId: string; type: string; response: Record<string, unknown> } {
-  if (!isRecord(body) || !isRecord(body.response)) return false;
+  if (!isRecord(body)) return false;
+  const response = body.response;
+  if (!isRecord(response)) return false;
   if (body.type !== "public-key" || !isB64url(body.id, 1024) || body.rawId !== body.id) return false;
-  return fields.every((f) => isB64url(body.response[f] as unknown, 16384));
+  return fields.every((f) => isB64url(response[f], 16384));
 }
 
 /**
