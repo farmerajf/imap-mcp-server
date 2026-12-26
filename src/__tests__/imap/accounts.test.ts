@@ -7,7 +7,6 @@ const config: Config = {
   port: 0,
   host: "127.0.0.1",
   attachmentsDirectory: "/tmp",
-  password: "",
   maxResults: 50,
   accounts: [
     {

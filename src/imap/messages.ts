@@ -158,6 +158,16 @@ function extractPreview(bodyBuffer: Buffer | undefined): string {
   return stripHtml(raw).slice(0, 200).trim();
 }
 
+/** The first of these that is a real date. Senders can put anything in a Date header. */
+function firstValidDate(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value !== "string" && !(value instanceof Date)) continue;
+    const date = new Date(value);
+    if (!Number.isNaN(date.getTime())) return date.toISOString();
+  }
+  return new Date().toISOString();
+}
+
 function formatSummary(
   msg: Record<string, unknown>,
   mailbox: string,
@@ -176,12 +186,9 @@ function formatSummary(
   const rawMessageId = (envelope.messageId as string | undefined) ?? "";
   const bareMessageId = stripMessageIdBrackets(rawMessageId);
 
-  const dateSent = envelope.date
-    ? new Date(envelope.date as string | Date).toISOString()
-    : new Date((msg.internalDate as string | Date | undefined) ?? Date.now()).toISOString();
-  const dateReceived = msg.internalDate
-    ? new Date(msg.internalDate as string | Date).toISOString()
-    : dateSent;
+  // One message with a bad date must not break listing the whole mailbox
+  const dateSent = firstValidDate(envelope.date, msg.internalDate);
+  const dateReceived = firstValidDate(msg.internalDate, dateSent);
 
   return {
     id: encodeMessageRef(accountName, mailbox, uid),
@@ -219,7 +226,7 @@ export async function listMessages(
     const offset = params.offset ?? 0;
     const sortAsc = params.sort === "date_asc";
 
-    return withMailbox(account, params.mailbox, async (client) => {
+    return await withMailbox(account, params.mailbox, async (client) => {
       // Build search criteria — all are server-side IMAP operations
       const criteria: Record<string, unknown> = {};
       if (params.unreadOnly) criteria.seen = false;

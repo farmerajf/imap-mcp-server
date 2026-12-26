@@ -11,7 +11,18 @@ export function stripMessageIdBrackets(messageId: string): string {
  */
 export function buildMailDeepLink(messageId: string): string {
   const bare = stripMessageIdBrackets(messageId);
-  return `message://${encodeURIComponent(`<${bare}>`)}`;
+  // encodeURIComponent throws on broken Unicode, which a sender can put here.
+  // A trip through UTF-8 replaces it.
+  const wellFormed = Buffer.from(bare).toString();
+  return `message://${encodeURIComponent(`<${wellFormed}>`)}`;
+}
+
+/**
+ * Remove Unicode "tag" characters. They are invisible to people but readable
+ * by an AI client, so an email can use them to hide instructions.
+ */
+export function stripInvisibleTags(text: string): string {
+  return text.replace(/[\u{E0000}-\u{E007F}]/gu, "");
 }
 
 /**

@@ -2,19 +2,31 @@ import { randomUUID } from "node:crypto";
 import express, { type ErrorRequestHandler, type Express, type Request, type Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Config } from "./config.js";
-import { createOAuth } from "./oauth.js";
+import { createOAuth, HOSTED_REDIRECT_URIS } from "./oauth.js";
+import { LOOPBACK_HOSTS } from "./pages.js";
+import { passkeySite } from "./passkey-auth.js";
 import type { PasskeyStore } from "./passkeys.js";
 import { createServer } from "./server.js";
 import type { SessionStore } from "./sessions.js";
 import type { TokenStore } from "./tokens.js";
 
+function isLoopbackHost(host: string): boolean {
+  return URL.canParse(`http://${host}`) && LOOPBACK_HOSTS.includes(new URL(`http://${host}`).hostname);
+}
+
+function isLoopbackOrigin(origin: string): boolean {
+  return URL.canParse(origin) && LOOPBACK_HOSTS.includes(new URL(origin).hostname);
+}
+
 export function createApp(
   config: Config,
   sessions: SessionStore,
   tokens: TokenStore,
+  passkeys: PasskeyStore,
   now: () => number = Date.now,
-  passkeys?: PasskeyStore,
 ): Express {
+  const site = passkeySite(config);
+  const publicHost = new URL(site.origin).host;
   const app = express();
   app.disable("x-powered-by");
   // The tunnel connects from this machine, so believe its X-Forwarded-*
@@ -27,11 +39,25 @@ export function createApp(
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
+      "Strict-Transport-Security": "max-age=31536000",
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cache-Control": "no-store",
+      // The sign-in pages replace this with their own
+      "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
     });
     next();
   });
 
-  const { router, requireToken } = createOAuth(config, tokens, now, passkeys);
+  // Only answer to our own names. Otherwise a web page could point its own
+  // domain at this computer and talk to the server as if it were same-origin.
+  app.use((req, res, next) => {
+    const host = req.get("host") ?? "";
+    if (host === publicHost || isLoopbackHost(host)) return next();
+    console.warn("[http] Refused a request for another host name");
+    res.status(421).json({ error: "Unknown host" });
+  });
+
+  const { router, requireToken } = createOAuth(config, tokens, passkeys, now);
   app.use(router);
 
   // --- MCP endpoints ---
@@ -40,11 +66,20 @@ export function createApp(
   // token check, same sessions.
   const mcpPaths = ["/", "/mcp"];
 
+  // The MCP spec requires this check. Apps' own servers send no Origin.
+  const allowedOrigins = [site.origin, ...HOSTED_REDIRECT_URIS.map((uri) => new URL(uri).origin)];
+  app.all(mcpPaths, (req, res, next) => {
+    const origin = req.get("origin");
+    if (origin === undefined || allowedOrigins.includes(origin) || isLoopbackOrigin(origin)) return next();
+    console.warn("[http] Refused an MCP request from another site");
+    res.status(403).json({ error: "Origin not allowed" });
+  });
+
   app.post(mcpPaths, requireToken, express.json(), async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     console.log(`[http] POST /mcp session=${sessionId ?? "none"} (active: ${sessions.size})`);
 
-    if (sessionId && sessions.has(sessionId)) {
+    if (sessionId && sessions.has(sessionId, res.locals.grantId)) {
       await sessions.handle(sessionId, req, res, req.body);
       return;
     }
@@ -70,7 +105,7 @@ export function createApp(
     await transport.handleRequest(req, res, req.body);
 
     if (transport.sessionId) {
-      sessions.add(transport.sessionId, transport, mcpServer);
+      sessions.add(transport.sessionId, res.locals.grantId, transport, mcpServer);
       console.log(`[http] Session initialized: ${transport.sessionId} (active: ${sessions.size})`);
     } else {
       // Not an initialize request, so no session was created: release it now.
@@ -81,7 +116,7 @@ export function createApp(
   app.get(mcpPaths, requireToken, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     console.log(`[http] GET /mcp session=${sessionId ?? "none"}`);
-    if (!sessionId || !sessions.has(sessionId)) {
+    if (!sessionId || !sessions.has(sessionId, res.locals.grantId)) {
       console.warn(`[http] GET with unknown session: ${sessionId ?? "none"}`);
       res.status(400).json({ error: "Invalid or missing session ID" });
       return;
@@ -92,7 +127,7 @@ export function createApp(
   app.delete(mcpPaths, requireToken, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     console.log(`[http] DELETE /mcp session=${sessionId ?? "none"}`);
-    if (!sessionId || !sessions.has(sessionId)) {
+    if (!sessionId || !sessions.has(sessionId, res.locals.grantId)) {
       console.warn(`[http] DELETE for unknown session: ${sessionId ?? "none"}`);
       res.status(400).json({ error: "Invalid or missing session ID" });
       return;
@@ -109,11 +144,11 @@ export function createApp(
   </g>
 </svg>`;
   app.get("/favicon.ico", (_req: Request, res: Response) => {
-    res.setHeader("Content-Type", "image/svg+xml");
+    res.set({ "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400" });
     res.send(FAVICON_SVG);
   });
   app.get("/favicon.svg", (_req: Request, res: Response) => {
-    res.setHeader("Content-Type", "image/svg+xml");
+    res.set({ "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400" });
     res.send(FAVICON_SVG);
   });
 

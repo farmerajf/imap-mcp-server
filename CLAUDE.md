@@ -22,12 +22,12 @@ Configured via `config.json` (or `CONFIG_PATH` env var) or CLI args (`--stdio`).
 - **stdio** (default): For Claude Desktop and local use
 - **http**: HTTP server with Streamable HTTP transport for remote access (Claude Web, iOS, etc.)
 
-HTTP mode requires `port`, plus either `"signIn": "passkey"` with an https `publicUrl`, or a `password`. It listens on `host` (default `127.0.0.1`, behind a tunnel or reverse proxy that provides HTTPS). Clients authenticate with OAuth (authorization code + PKCE, approved on a passkey or password sign-in page) and call `POST /mcp` with a bearer token.
+HTTP mode requires `port` and an https `publicUrl`. It listens on `host` (default `127.0.0.1`, behind a tunnel or reverse proxy that provides HTTPS). Clients authenticate with OAuth (authorization code + PKCE, approved on a passkey sign-in page) and call `POST /mcp` with a bearer token.
 
 ## Architecture
 
 - **Entry point**: `src/index.ts` — transport selection and startup
-- **HTTP app**: `src/http.ts` — Express app: security headers, `/mcp` routes (also served at `/`), error handling
+- **HTTP app**: `src/http.ts` — Express app: security headers, host and origin checks, `/mcp` routes (also served at `/`), error handling
 - **OAuth**: `src/oauth.ts` — sign-in flow and token check; `src/tokens.ts` — hashed token storage; `src/login-limiter.ts` — per-address attempt limits; `src/pages.ts` — shared sign-in page bits
 - **Passkeys**: `src/passkey-auth.ts` — WebAuthn sign-in and enrollment routes (SimpleWebAuthn); `src/passkeys.ts` — `passkeys.json`, re-read on every use so CLI changes apply at once, and changed only under `passkeys.json.lock`; `src/passkeys-cli.ts` — `npm run passkeys -- add|list|remove`
 - **Config**: `src/config.ts` — loads config.json, validates per transport mode
@@ -55,10 +55,10 @@ HTTP mode requires `port`, plus either `"signIn": "passkey"` with an https `publ
 - Sending is capped by `maxSendsPerHour` (default 20, all accounts, in memory), counted before delivery
 - Once SMTP has accepted a message, later failures are reported as warnings, never errors, so callers don't retry and send twice
 - Search uses server-side IMAP criteria (FROM/DATE/FLAG are indexed and fast; TEXT is full-scan)
-- Email content is hostile input: parse raw messages with `parseMessage`, not `simpleParser`; use linear-time HTML handling (no regexes that can backtrack); pass sender-chosen names through `safeFilename`
+- Email content is hostile input: parse raw messages with `parseMessage`, not `simpleParser`; use linear-time HTML handling (no regexes that can backtrack); pass sender-chosen names through `safeFilename`; never let one malformed message throw while listing others
 - Only `isAllowedRedirectUri` addresses may receive an OAuth code. Loosening it lets a phishing link steal mailbox access
-- With `"signIn": "passkey"`, never accept a password, and only a CLI-issued one-time link may add a passkey. WebAuthn checks stay in SimpleWebAuthn: require user verification, `none` attestation only, the `publicUrl` origin and RP ID, single-use challenges tied to the browser by cookie, and compare-and-set on the counter
-- Every grant made with a passkey records its credential ID, and `TokenStore` refuses it once that passkey is gone
+- Passkeys are the only way to sign in. Never add a password back, and only a CLI-issued one-time link may add a passkey. WebAuthn checks stay in SimpleWebAuthn: require user verification, `none` attestation only, the `publicUrl` origin and RP ID, single-use challenges tied to the browser by a signed cookie, and compare-and-set on the counter. Unfinished sign-ins must not take up memory, or strangers can push out a real one
+- Every grant records the credential ID of the passkey that approved it, and `TokenStore` refuses it once that passkey is gone. MCP sessions belong to the grant that opened them
 - Dependencies are pinned to exact versions, and `.npmrc` turns off install scripts
 - Default search range: last 30 days (pass `all_time: true` to override)
 
@@ -70,7 +70,6 @@ HTTP mode requires `port`, plus either `"signIn": "passkey"` with an https `publ
 {
   "port": 3032,
   "host": "127.0.0.1",
-  "password": "a-long-random-password",
   "publicUrl": "https://imap-mcp.example.com",
   "allowedRedirectUris": [],
   "attachmentsDirectory": "~/Downloads",
@@ -108,7 +107,7 @@ npm run test:perf  # integration perf tests (requires config.json with real cred
 ```
 
 - Unit tests live in `src/__tests__/` mirroring the source tree
-- Mock `executeJXA` / IMAP client with `vi.mock` to test modules without a live server
+- Mock the IMAP client with `vi.mock` to test modules without a live server
 - Pure helper functions (utils, config, search logic) must have full unit test coverage
 - New tools and bug fixes must each include at least one test proving the behaviour
 

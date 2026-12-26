@@ -21,7 +21,6 @@ const config: Config = {
   transport: "stdio",
   host: "127.0.0.1",
   port: 0,
-  password: "",
   maxResults: 50,
   attachmentsDirectory: "/tmp",
   accounts: [

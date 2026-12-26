@@ -5,16 +5,9 @@ export interface Limit {
   windowMs: number;
 }
 
-export interface Limits {
-  perClient: Limit;
-  /** Backstop for guessing spread over many addresses. Leave out for none. */
-  global?: Limit;
-}
-
-const PASSWORD_LIMITS: Limits = {
-  perClient: { max: 5, windowMs: 15 * 60 * 1000 },
-  global: { max: 50, windowMs: 60 * 60 * 1000 },
-};
+// Enough for any real use. Past this, the oldest entries are forgotten, so a
+// flood from many addresses can't use up memory.
+const MAX_CLIENTS = 10_000;
 
 interface Counter {
   count: number;
@@ -34,39 +27,35 @@ function clientKey(ip: string): string {
 }
 
 /**
- * Counts attempts per client address, by default wrong passwords. Clients that
- * already hold a token are unaffected.
+ * Counts attempts per client address. There is no limit across addresses: it
+ * would let a stranger lock the owner out. Clients that already hold a token
+ * are unaffected.
  */
 export class LoginLimiter {
+  // Every entry lasts equally long and a Map keeps insertion order, so the
+  // first entry always expires first.
   private readonly clients = new Map<string, Counter>();
-  private global: Counter = { count: 0, resetAt: 0 };
 
   constructor(
-    private readonly now: () => number = Date.now,
-    private readonly limits: Limits = PASSWORD_LIMITS,
+    private readonly now: () => number,
+    private readonly limit: Limit,
   ) {}
 
   isBlocked(ip: string): boolean {
     this.expire();
-    const { perClient, global } = this.limits;
-    return (
-      (global !== undefined && this.global.count >= global.max) ||
-      (this.clients.get(clientKey(ip))?.count ?? 0) >= perClient.max
-    );
+    return (this.clients.get(clientKey(ip))?.count ?? 0) >= this.limit.max;
   }
 
   recordFailure(ip: string): void {
     this.expire();
-    const { perClient, global } = this.limits;
-    if (global) {
-      if (this.global.count === 0) this.global.resetAt = this.now() + global.windowMs;
-      this.global.count++;
-    }
-
     const key = clientKey(ip);
     const counter = this.clients.get(key);
-    if (counter) counter.count++;
-    else this.clients.set(key, { count: 1, resetAt: this.now() + perClient.windowMs });
+    if (counter) {
+      counter.count++;
+      return;
+    }
+    if (this.clients.size >= MAX_CLIENTS) this.clients.delete(this.clients.keys().next().value!);
+    this.clients.set(key, { count: 1, resetAt: this.now() + this.limit.windowMs });
   }
 
   recordSuccess(ip: string): void {
@@ -75,9 +64,9 @@ export class LoginLimiter {
 
   private expire(): void {
     const now = this.now();
-    if (now >= this.global.resetAt) this.global = { count: 0, resetAt: 0 };
     for (const [key, counter] of this.clients) {
-      if (now >= counter.resetAt) this.clients.delete(key);
+      if (now < counter.resetAt) return;
+      this.clients.delete(key);
     }
   }
 }

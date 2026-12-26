@@ -19,6 +19,8 @@ export interface SessionStoreOptions {
 }
 
 interface Session {
+  /** The sign-in that opened it. Tokens from any other sign-in can't use it. */
+  grantId: string;
   transport: StreamableHTTPServerTransport;
   server: McpServer;
   lastSeen: number;
@@ -42,12 +44,13 @@ export class SessionStore {
     return this.sessions.size;
   }
 
-  has(id: string): boolean {
-    return this.sessions.has(id);
+  /** Whether the session exists and was opened by this sign-in. */
+  has(id: string, grantId: string): boolean {
+    return this.sessions.get(id)?.grantId === grantId;
   }
 
-  add(id: string, transport: StreamableHTTPServerTransport, server: McpServer): void {
-    this.sessions.set(id, { transport, server, lastSeen: this.now(), inFlight: 0 });
+  add(id: string, grantId: string, transport: StreamableHTTPServerTransport, server: McpServer): void {
+    this.sessions.set(id, { grantId, transport, server, lastSeen: this.now(), inFlight: 0 });
   }
 
   /** Forget a session whose transport has already closed. */
