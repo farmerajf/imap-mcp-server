@@ -60,7 +60,6 @@ describe("loadConfig — stdio mode (--stdio flag)", () => {
     mockedRead.mockReturnValue(
       JSON.stringify({
         port: 3031,
-        password: "key",
         accounts: [
           { name: "iCloud", host: "imap.mail.me.com", port: 993, user: "a@b.com", password: "x" },
         ],
@@ -78,30 +77,43 @@ describe("loadConfig — stdio mode (--stdio flag)", () => {
 describe("loadConfig — http mode (no --stdio flag)", () => {
   it("throws when port is missing", () => {
     mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ password: "secret" }));
+    mockedRead.mockReturnValue(JSON.stringify({ publicUrl: "https://imap.example.com" }));
     expect(() => loadConfig()).toThrow("valid port");
   });
 
-  it("throws when password is missing", () => {
+  const PUBLIC = "https://imap.example.com";
+  const load = (extra: object = {}) => {
     mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ port: 3031 }));
-    expect(() => loadConfig()).toThrow("password");
-  });
-
-  it("loads valid http config", () => {
-    mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, password: "secret" }));
-    const cfg = loadConfig();
-    expect(cfg.transport).toBe("http");
-    expect(cfg.port).toBe(3031);
-    expect(cfg.password).toBe("secret");
-  });
-
-  const load = (extra: object) => {
-    mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, password: "secret", ...extra }));
+    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, publicUrl: PUBLIC, ...extra }));
     return loadConfig();
   };
+
+  it("loads valid http config", () => {
+    const cfg = load();
+    expect(cfg.transport).toBe("http");
+    expect(cfg.port).toBe(3031);
+    expect(cfg.publicUrl).toBe(PUBLIC);
+  });
+
+  it("needs the server's https address, which passkeys are tied to", () => {
+    for (const publicUrl of [undefined, "imap.example.com", "http://imap.example.com", "https://user:pw@imap.example.com"]) {
+      expect(() => load({ publicUrl })).toThrow("publicUrl");
+    }
+  });
+
+  it("refuses to start with password sign-in, rather than ignoring the setting", () => {
+    expect(() => load({ signIn: "password", password: "secret" })).toThrow("removed");
+    expect(() => load({ signIn: "magic" })).toThrow("signIn");
+  });
+
+  it("still loads a config from before passwords were removed, without the password", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const cfg = load({ signIn: "passkey", password: "hunter2-secret" });
+    expect(JSON.stringify(cfg)).not.toContain("hunter2-secret");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("no longer used"));
+    expect(warn.mock.calls.join()).not.toContain("hunter2-secret");
+    warn.mockRestore();
+  });
 
   it("listens on this machine only unless told otherwise", () => {
     expect(load({}).host).toBe("127.0.0.1");
@@ -112,43 +124,12 @@ describe("loadConfig — http mode (no --stdio flag)", () => {
     expect(load({}).attachmentsDirectory).toBe(join(homedir(), "Downloads"));
     expect(load({ attachmentsDirectory: "~/Mail" }).attachmentsDirectory).toBe(join(homedir(), "Mail"));
   });
-
-  it("rejects a publicUrl that isn't a URL", () => {
-    expect(() => load({ publicUrl: "imap.example.com" })).toThrow("publicUrl");
-  });
-});
-
-describe("loadConfig — signIn", () => {
-  const load = (config: object) => {
-    mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, ...config }));
-    return loadConfig();
-  };
-
-  it("keeps password sign-in unless told otherwise", () => {
-    expect(load({ password: "secret" }).signIn).toBe("password");
-  });
-
-  it("needs no password with passkeys", () => {
-    const cfg = load({ signIn: "passkey", publicUrl: "https://imap.example.com" });
-    expect(cfg.signIn).toBe("passkey");
-  });
-
-  it("needs the server's https address with passkeys", () => {
-    expect(() => load({ signIn: "passkey" })).toThrow("publicUrl");
-    expect(() => load({ signIn: "passkey", publicUrl: "http://imap.example.com" })).toThrow("https");
-    expect(() => load({ signIn: "passkey", publicUrl: "https://user:pw@imap.example.com" })).toThrow("https");
-  });
-
-  it("rejects an unknown sign-in method", () => {
-    expect(() => load({ signIn: "magic", password: "secret" })).toThrow("signIn");
-  });
 });
 
 describe("loadConfig — maxSendsPerHour", () => {
   const load = (maxSendsPerHour?: unknown) => {
     mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, password: "secret", maxSendsPerHour }));
+    mockedRead.mockReturnValue(JSON.stringify({ port: 3031, publicUrl: "https://imap.example.com", maxSendsPerHour }));
     return loadConfig().maxSendsPerHour;
   };
 

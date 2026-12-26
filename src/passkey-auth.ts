@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import express, { type Request, type Response, type Router } from "express";
 import {
   generateAuthenticationOptions,
@@ -17,9 +17,8 @@ import { MAX_PASSKEYS, type PasskeyStore } from "./passkeys.js";
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const CEREMONY_TIMEOUT_MS = 2 * 60 * 1000;
-// Sign-ins started but not finished. Each entry is small, and the per-address
-// limit below stops one client from filling it.
-const MAX_PENDING = 1000;
+// Browsers drop cookies over 4096 bytes, name and attributes included
+const MAX_COOKIE_LENGTH = 3800;
 // ES256 and RS256 cover iCloud Keychain, Google, Windows Hello and security keys
 const ALGORITHMS = [-7, -257];
 const COOKIE = "imap-mcp-passkey";
@@ -27,10 +26,10 @@ const RP_NAME = "IMAP MCP";
 
 const MINUTE = 60 * 1000;
 // Starting a sign-in only costs a little memory, so allow a fair number.
-const START_LIMITS = { perClient: { max: 30, windowMs: 15 * MINUTE } };
+const START_LIMIT = { max: 30, windowMs: 15 * MINUTE };
 // A passkey can't be guessed, so a failed check is a bug, a cancelled retry or
 // an attack. There is no global limit: it would only let a stranger lock you out.
-const FAILURE_LIMITS = { perClient: { max: 10, windowMs: 15 * MINUTE } };
+const FAILURE_LIMIT = { max: 10, windowMs: 15 * MINUTE };
 
 interface PendingSignIn {
   kind: "sign-in";
@@ -53,8 +52,10 @@ export interface PasskeySite {
   rpID: string;
 }
 
-export function passkeySite(config: Config): PasskeySite | null {
-  if (!config.publicUrl || !isPasskeyOrigin(config.publicUrl)) return null;
+export function passkeySite(config: Config): PasskeySite {
+  if (!config.publicUrl || !isPasskeyOrigin(config.publicUrl)) {
+    throw new Error("Signing in needs publicUrl set to the server's https address");
+  }
   const url = new URL(config.publicUrl);
   return { origin: url.origin, rpID: url.hostname };
 }
@@ -169,7 +170,7 @@ function pageShell(title: string, body: string, script: string): string {
 </html>`;
 }
 
-/** The authorization page when passkeys are on. Nothing on it is secret. */
+/** The authorization page. Nothing on it is secret. */
 export function renderPasskeySignInPage(params: AuthorizeParams, hasPasskeys: boolean): { html: string; csp: string } {
   const destination = escapeHtml(describeDestination(params.redirectUri));
   const body = hasPasskeys
@@ -237,20 +238,22 @@ export interface PasskeyRouterOptions {
   config: Config;
   store: PasskeyStore;
   now: () => number;
-  /** Whether passkeys may sign in. Adding one works either way. */
-  signInEnabled: boolean;
   checkAuthorize: (source: unknown) => AuthorizeCheck;
   issueCode: (params: AuthorizeParams, credentialId: string) => string;
 }
 
 export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
-  const { config, store, now, signInEnabled, checkAuthorize, issueCode } = options;
+  const { config, store, now, checkAuthorize, issueCode } = options;
   const site = passkeySite(config);
   const router = express.Router();
-  const pending = new Map<string, Pending>();
-  const starts = new LoginLimiter(now, START_LIMITS);
-  const failures = new LoginLimiter(now, FAILURE_LIMITS);
-  const secureCookie = site?.origin.startsWith("https:") ?? false;
+  // Ceremonies in progress live in a signed cookie, not in memory, so a flood of
+  // unfinished sign-ins can't push out a real one. The key lasts until restart.
+  const cookieKey = randomBytes(32);
+  // Challenges that have been answered correctly, kept until they expire
+  const answered = new Map<string, number>();
+  const starts = new LoginLimiter(now, START_LIMIT);
+  const failures = new LoginLimiter(now, FAILURE_LIMIT);
+  const secureCookie = site.origin.startsWith("https:");
   const cookieName = secureCookie ? `__Host-${COOKIE}` : COOKIE;
 
   function setCookie(res: Response, value: string, maxAgeMs: number) {
@@ -260,36 +263,44 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
     );
   }
 
-  /** Start a ceremony: remember its challenge and tie it to this browser. */
-  function begin(res: Response, entry: Pending) {
-    for (const [key, value] of pending) {
-      if (now() >= value.expires) pending.delete(key);
-    }
-    while (pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value!);
-    const id = randomBytes(32).toString("base64url");
-    pending.set(id, entry);
-    setCookie(res, id, CHALLENGE_TTL_MS);
+  const signature = (payload: string) => createHmac("sha256", cookieKey).update(payload).digest();
+
+  /** Start a ceremony by giving this browser its signed details. False if they don't fit in a cookie. */
+  function begin(res: Response, entry: Pending): boolean {
+    const payload = Buffer.from(JSON.stringify(entry)).toString("base64url");
+    const value = `${payload}.${signature(payload).toString("base64url")}`;
+    if (value.length > MAX_COOKIE_LENGTH) return false;
+    setCookie(res, value, CHALLENGE_TTL_MS);
+    return true;
   }
 
-  /** Take the ceremony this browser started. Each challenge is answered at most once. */
+  /** Read the ceremony this browser started, and clear its cookie. */
   function take<K extends Pending["kind"]>(req: Request, res: Response, kind: K): Extract<Pending, { kind: K }> | null {
-    const id = readCookie(req, cookieName);
+    const [payload, mac, ...rest] = (readCookie(req, cookieName) ?? "").split(".");
     setCookie(res, "", 0);
-    if (!id) return null;
-    const entry = pending.get(id);
-    pending.delete(id);
-    if (!entry || entry.kind !== kind || now() >= entry.expires) return null;
+    if (!payload || !mac || rest.length > 0) return null;
+    const expected = signature(payload);
+    const actual = Buffer.from(mac, "base64url");
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+    const entry = JSON.parse(Buffer.from(payload, "base64url").toString()) as Pending;
+    if (entry.kind !== kind || now() >= entry.expires) return null;
     return entry as Extract<Pending, { kind: K }>;
+  }
+
+  /** Use up a challenge that was answered correctly. False if it already was. */
+  function claimChallenge(entry: Pending): boolean {
+    for (const [challenge, expires] of answered) {
+      if (now() >= expires) answered.delete(challenge);
+    }
+    if (answered.has(entry.challenge)) return false;
+    answered.set(entry.challenge, entry.expires);
+    return true;
   }
 
   // Every passkey route: our own pages only, JSON only, and never cached.
   // Requiring JSON means another site's form can't post here without a
   // CORS preflight, which this server never approves.
   router.use("/oauth/passkey", (req, res, next) => {
-    if (!site) {
-      res.status(503).type("text/plain").send("Set publicUrl to this server's https address to use passkeys.");
-      return;
-    }
     if (req.method === "POST") {
       if (req.get("origin") !== site.origin || !req.is("application/json")) {
         console.warn(`[passkey] Refused a request from another site (${req.get("origin") ?? "no origin"})`);
@@ -312,7 +323,6 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
   // --- Sign-in ---
 
   router.post("/oauth/passkey/options", async (req, res) => {
-    if (!signInEnabled) return void sendError(res, 404, "Passkey sign-in is turned off.");
     const ip = req.ip ?? "unknown";
     if (starts.isBlocked(ip)) return void sendError(res, 429, "Too many sign-in attempts. Please try again later.");
     starts.recordFailure(ip);
@@ -323,16 +333,16 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
     // No allowCredentials: passkeys are discoverable, and leaving them out
     // means the page doesn't hand credential IDs to whoever opens it.
     const opts = await generateAuthenticationOptions({
-      rpID: site!.rpID,
+      rpID: site.rpID,
       userVerification: "required",
       timeout: CEREMONY_TIMEOUT_MS,
     });
-    begin(res, { kind: "sign-in", challenge: opts.challenge, params: check.params, expires: now() + CHALLENGE_TTL_MS });
+    const begun = begin(res, { kind: "sign-in", challenge: opts.challenge, params: check.params, expires: now() + CHALLENGE_TTL_MS });
+    if (!begun) return void sendError(res, 400, "Missing or invalid parameters");
     res.json(opts);
   });
 
   router.post("/oauth/passkey/verify", async (req, res) => {
-    if (!signInEnabled) return void sendError(res, 404, "Passkey sign-in is turned off.");
     const entry = take(req, res, "sign-in");
     if (!entry) return void fail(req, res, 400, "This sign-in expired. Please start again.", "Sign-in with no matching challenge");
 
@@ -354,8 +364,8 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
       const result = await verifyAuthenticationResponse({
         response: body as unknown as AuthenticationResponseJSON,
         expectedChallenge: entry.challenge,
-        expectedOrigin: site!.origin,
-        expectedRPID: site!.rpID,
+        expectedOrigin: site.origin,
+        expectedRPID: site.rpID,
         requireUserVerification: true,
         credential: {
           id: passkey.id,
@@ -368,6 +378,10 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
       newCounter = result.authenticationInfo.newCounter;
     } catch {
       return void fail(req, res, 400, "The passkey could not be verified.", `Failed check for passkey "${passkey.name}"`);
+    }
+    // Counters stay at 0 for iCloud Keychain, so this is what stops a replay
+    if (!claimChallenge(entry)) {
+      return void fail(req, res, 400, "This sign-in was already used. Please start again.", "Replayed sign-in response");
     }
     if (!store.recordUse(passkey.id, passkey.counter, newCounter)) {
       return void fail(req, res, 409, "This sign-in was already used. Please start again.", "Passkey counter changed during sign-in");
@@ -402,9 +416,9 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
     }
     const opts = await generateRegistrationOptions({
       rpName: RP_NAME,
-      rpID: site!.rpID,
+      rpID: site.rpID,
       userID: isoBase64URL.toBuffer(store.userId),
-      userName: `IMAP MCP (${site!.rpID})`,
+      userName: `IMAP MCP (${site.rpID})`,
       userDisplayName: "IMAP MCP",
       attestationType: "none",
       supportedAlgorithmIDs: ALGORITHMS,
@@ -441,8 +455,8 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
       const result = await verifyRegistrationResponse({
         response: body as unknown as RegistrationResponseJSON,
         expectedChallenge: entry.challenge,
-        expectedOrigin: site!.origin,
-        expectedRPID: site!.rpID,
+        expectedOrigin: site.origin,
+        expectedRPID: site.rpID,
         requireUserVerification: true,
         supportedAlgorithmIDs: ALGORITHMS,
       });
@@ -453,6 +467,9 @@ export function createPasskeyRouter(options: PasskeyRouterOptions): Router {
       return void fail(req, res, 400, "The passkey could not be verified.", "Failed enrollment check");
     }
 
+    if (!claimChallenge(entry)) {
+      return void fail(req, res, 400, "This step was already used. Open the link again.", "Replayed enrollment response");
+    }
     const outcome = store.addPasskey(entry.enrollmentHash, {
       id: credential.id,
       publicKey: isoBase64URL.fromBuffer(credential.publicKey),

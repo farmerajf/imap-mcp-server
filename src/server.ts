@@ -14,6 +14,7 @@ import { createDraft, replyToMessage, forwardMessage } from "./imap/compose.js";
 import { sendDraft } from "./imap/send.js";
 import { downloadAttachment, downloadAllAttachments } from "./imap/attachments.js";
 import type { Config } from "./config.js";
+import { stripInvisibleTags } from "./utils.js";
 
 function errorResponse(message: string) {
   return {
@@ -23,7 +24,7 @@ function errorResponse(message: string) {
 }
 
 function successResponse(data: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+  return { content: [{ type: "text" as const, text: stripInvisibleTags(JSON.stringify(data, null, 2)) }] };
 }
 
 export function createServer(config: Config): McpServer {

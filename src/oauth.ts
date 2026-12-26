@@ -1,9 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import express, { type Request, type RequestHandler, type Response, type Router } from "express";
+import express, { type RequestHandler, type Response, type Router } from "express";
 import type { Config } from "./config.js";
-import { LoginLimiter } from "./login-limiter.js";
-import { describeDestination, escapeHtml, LOOPBACK_HOSTS, PAGE_STYLES, PAGE_STYLES_HASH, SCRIPTED_PAGE_REFERRER_POLICY } from "./pages.js";
-import { createPasskeyRouter, renderPasskeySignInPage } from "./passkey-auth.js";
+import { LOOPBACK_HOSTS, SCRIPTED_PAGE_REFERRER_POLICY } from "./pages.js";
+import { createPasskeyRouter, passkeySite, renderPasskeySignInPage } from "./passkey-auth.js";
 import type { PasskeyStore } from "./passkeys.js";
 import type { TokenStore } from "./tokens.js";
 
@@ -11,8 +10,8 @@ const CODE_TTL_MS = 5 * 60 * 1000;
 
 // Where an authorization code may be delivered. Anyone can send a sign-in link
 // to this server, so an open redirect_uri would hand mailbox access to whoever
-// wrote the link as soon as the password was typed.
-const HOSTED_REDIRECT_URIS = [
+// wrote the link as soon as the passkey was used.
+export const HOSTED_REDIRECT_URIS = [
   "https://claude.ai/api/mcp/auth_callback",
   "https://claude.com/api/mcp/auth_callback",
   "https://chatgpt.com/connector_platform_oauth_redirect",
@@ -41,7 +40,6 @@ export function isAllowedRedirectUri(uri: string, extra: string[] = []): boolean
   );
 }
 
-
 /** Hashing first gives equal lengths, which timingSafeEqual needs. */
 function secretsMatch(a: string, b: string): boolean {
   const digest = (s: string) => createHash("sha256").update(s).digest();
@@ -56,21 +54,12 @@ export function stringParams(source: unknown): Record<string, string | undefined
   );
 }
 
-export function externalBase(req: Request, config: Config): string {
-  if (config.publicUrl) return new URL(config.publicUrl).origin;
-  const host = req.get("host") ?? "";
-  if (!/^[A-Za-z0-9.\-:[\]]+$/.test(host)) return `http://localhost:${config.port}`;
-  return `${req.protocol}://${host}`;
-}
-
-
 export interface AuthorizeParams {
   redirectUri: string;
   state: string;
   codeChallenge: string;
   clientId: string;
 }
-
 
 export type AuthorizeCheck =
   | { ok: true; params: AuthorizeParams }
@@ -94,6 +83,7 @@ export function checkAuthorizeParams(source: unknown, extraRedirectUris: string[
     !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge) ||
     (params.code_challenge_method ?? "S256") !== "S256" ||
     (params.response_type ?? "code") !== "code" ||
+    redirectUri.length > 512 ||
     (params.state ?? "").length > 1024 ||
     (params.client_id ?? "").length > 256
   ) {
@@ -105,42 +95,13 @@ export function checkAuthorizeParams(source: unknown, extraRedirectUris: string[
   };
 }
 
-function renderAuthPage(params: AuthorizeParams, error?: string): string {
-  const destination = describeDestination(params.redirectUri);
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>IMAP MCP: Authorize</title>
-  <style>${PAGE_STYLES}</style>
-</head>
-<body>
-  <div class="card">
-    <h1>IMAP MCP</h1>
-    <p>Enter your password to give <strong>${escapeHtml(destination)}</strong> full access to your email. Only continue if you started this yourself.</p>
-    ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
-    <form method="POST" action="/oauth/authorize">
-      <input type="hidden" name="redirect_uri" value="${escapeHtml(params.redirectUri)}">
-      <input type="hidden" name="state" value="${escapeHtml(params.state)}">
-      <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}">
-      <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}">
-      <label for="password">Password</label>
-      <input type="password" id="password" name="password" autofocus autocomplete="current-password">
-      <button type="submit">Authorize</button>
-    </form>
-  </div>
-</body>
-</html>`;
-}
-
 interface PendingCode {
   codeChallenge: string;
   redirectUri: string;
   clientId: string;
   expires: number;
-  /** The passkey that approved the request, when passkeys are in use */
-  credentialId?: string;
+  /** The passkey that approved the request */
+  credentialId: string;
 }
 
 // Unredeemed codes are dropped once there are this many, oldest first, so
@@ -150,17 +111,15 @@ const MAX_PENDING_CODES = 100;
 export function createOAuth(
   config: Config,
   tokens: TokenStore,
+  passkeys: PasskeyStore,
   now: () => number = Date.now,
-  passkeys?: PasskeyStore,
 ): { router: Router; requireToken: RequestHandler } {
-  const usePasskeys = config.signIn === "passkey";
-  if (usePasskeys && !passkeys) throw new Error("Passkey sign-in needs a passkey store");
+  const base = passkeySite(config).origin;
   const pendingCodes = new Map<string, PendingCode>();
-  const limiter = new LoginLimiter(now);
   const router = express.Router();
 
   /** Make a single-use authorization code and return the address to send the browser to. */
-  function issueCode(params: AuthorizeParams, credentialId?: string): string {
+  function issueCode(params: AuthorizeParams, credentialId: string): string {
     for (const [key, pending] of pendingCodes) {
       if (now() >= pending.expires) pendingCodes.delete(key);
     }
@@ -173,7 +132,7 @@ export function createOAuth(
       redirectUri: params.redirectUri,
       clientId: params.clientId,
       expires: now() + CODE_TTL_MS,
-      ...(credentialId !== undefined ? { credentialId } : {}),
+      credentialId,
     });
     const dest = new URL(params.redirectUri);
     dest.searchParams.set("code", code);
@@ -183,29 +142,25 @@ export function createOAuth(
 
   // --- Discovery ---
 
-  router.get("/.well-known/oauth-protected-resource", (req, res) => {
-    const base = externalBase(req, config);
+  router.get("/.well-known/oauth-protected-resource", (_req, res) => {
     res.json({ resource: base, authorization_servers: [base] });
   });
 
-  router.get("/.well-known/oauth-authorization-server", (req, res) => {
-    const base = externalBase(req, config);
+  router.get("/.well-known/oauth-authorization-server", (_req, res) => {
     res.json({
       issuer: base,
       authorization_endpoint: `${base}/oauth/authorize`,
       token_endpoint: `${base}/oauth/token`,
       registration_endpoint: `${base}/oauth/register`,
+      revocation_endpoint: `${base}/oauth/revoke`,
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
+      revocation_endpoint_auth_methods_supported: ["none"],
     });
   });
 
-  router.use("/oauth", (_req, res, next) => {
-    res.set("Cache-Control", "no-store");
-    next();
-  });
   router.use("/oauth", express.json({ limit: "16kb" }), express.urlencoded({ extended: false, limit: "16kb" }));
 
   // Dynamic client registration (RFC 7591). Nothing is stored: every client is
@@ -236,7 +191,7 @@ export function createOAuth(
     });
   });
 
-  // --- Authorization endpoint: show password form, then redirect with code ---
+  // --- Authorization endpoint: show the passkey page ---
 
   /** Validate the request, answering it with an error and returning null if it's bad. */
   function readAuthorizeParams(source: unknown, res: Response): AuthorizeParams | null {
@@ -246,22 +201,10 @@ export function createOAuth(
     return null;
   }
 
-  function sendAuthPage(res: Response, status: number, params: AuthorizeParams, error?: string) {
-    res
-      .status(status)
-      .set(
-        "Content-Security-Policy",
-        `default-src 'none'; style-src 'sha256-${PAGE_STYLES_HASH}'; frame-ancestors 'none'; base-uri 'none'`,
-      )
-      .type("html")
-      .send(renderAuthPage(params, error));
-  }
-
   router.get("/oauth/authorize", (req, res) => {
     const params = readAuthorizeParams(req.query, res);
     if (!params) return;
-    if (!usePasskeys) return void sendAuthPage(res, 200, params);
-    const page = renderPasskeySignInPage(params, passkeys!.count > 0);
+    const page = renderPasskeySignInPage(params, passkeys.count > 0);
     res
       .status(200)
       .set({ "Content-Security-Policy": page.csp, "Referrer-Policy": SCRIPTED_PAGE_REFERRER_POLICY })
@@ -269,48 +212,15 @@ export function createOAuth(
       .send(page.html);
   });
 
-  router.post("/oauth/authorize", (req, res) => {
-    if (usePasskeys) {
-      // Never accept a password when passkeys are on, even a correct one
-      console.warn(`[oauth] Refused a password sign-in from ${req.ip}: passkeys are required`);
-      res.status(403).type("text/plain").send("Password sign-in is turned off. Sign in with a passkey.");
-      return;
-    }
-    const params = readAuthorizeParams(req.body, res);
-    if (!params) return;
-
-    const ip = req.ip ?? "unknown";
-    // Checked before the password, so a correct guess is refused too
-    if (limiter.isBlocked(ip)) {
-      console.warn(`[oauth] Too many failed attempts, refusing ${ip}`);
-      sendAuthPage(res, 429, params, "Too many failed attempts. Please try again later.");
-      return;
-    }
-    if (!secretsMatch(stringParams(req.body).password ?? "", config.password)) {
-      limiter.recordFailure(ip);
-      console.warn(`[oauth] Failed authorization attempt from ${ip}`);
-      sendAuthPage(res, 401, params, "Incorrect password. Please try again.");
-      return;
-    }
-    limiter.recordSuccess(ip);
-
-    const dest = issueCode(params);
-    console.log(`[oauth] Password accepted from ${ip}, redirecting to ${new URL(dest).host}`);
-    res.redirect(dest);
-  });
-
-  if (passkeys) {
-    router.use(
-      createPasskeyRouter({
-        config,
-        store: passkeys,
-        now,
-        signInEnabled: usePasskeys,
-        checkAuthorize: (source) => checkAuthorizeParams(source, config.allowedRedirectUris),
-        issueCode,
-      }),
-    );
-  }
+  router.use(
+    createPasskeyRouter({
+      config,
+      store: passkeys,
+      now,
+      checkAuthorize: (source) => checkAuthorizeParams(source, config.allowedRedirectUris),
+      issueCode,
+    }),
+  );
 
   // --- Token endpoint ---
 
@@ -335,11 +245,11 @@ export function createOAuth(
         console.warn("[oauth] Rejected authorization code");
         return void invalidGrant();
       }
-      if (usePasskeys && (pending.credentialId === undefined || !passkeys!.has(pending.credentialId))) {
+      if (!passkeys.has(pending.credentialId)) {
         console.warn("[oauth] Rejected authorization code: its passkey was removed");
         return void invalidGrant();
       }
-      issued = tokens.issue(pending.clientId, undefined, pending.credentialId);
+      issued = tokens.issue(pending.clientId, pending.credentialId);
     } else if (params.grant_type === "refresh_token") {
       issued = tokens.refresh(params.refresh_token ?? "", params.client_id);
       if (!issued) return void invalidGrant();
@@ -356,12 +266,22 @@ export function createOAuth(
     });
   });
 
+  // Lets a client end its own access, e.g. when it is disconnected (RFC 7009).
+  // The answer is the same for unknown tokens, so it reveals nothing.
+  router.post("/oauth/revoke", (req, res) => {
+    tokens.revoke(stringParams(req.body).token ?? "");
+    res.status(200).end();
+  });
+
   const requireToken: RequestHandler = (req, res, next) => {
     const token = /^Bearer (\S+)$/i.exec(req.get("authorization") ?? "")?.[1];
-    if (token && tokens.isValidAccessToken(token)) return next();
+    const grantId = token && tokens.findGrant(token);
+    if (grantId) {
+      res.locals.grantId = grantId;
+      return next();
+    }
 
     console.warn(`[http] Unauthorized request from ${req.ip}`);
-    const base = externalBase(req, config);
     res
       .status(401)
       .set(

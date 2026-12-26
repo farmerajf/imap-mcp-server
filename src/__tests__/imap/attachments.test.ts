@@ -50,7 +50,6 @@ beforeEach(() => {
     transport: "stdio",
     port: 0,
     host: "127.0.0.1",
-    password: "",
     attachmentsDirectory: root,
     maxResults: 50,
     accounts: [{ name: "Test", host: "h", port: 993, user: "u", password: "p" }],
@@ -139,5 +138,12 @@ describe("safeFilename", () => {
     const name = safeFilename(`${"a".repeat(500)}.pdf`);
     expect(name.length).toBe(200);
     expect(name.endsWith(".pdf")).toBe(true);
+  });
+
+  // Regression: the limit counted characters, so a long emoji name was too long
+  // for the file system and blocked every attachment on the email
+  it("counts bytes, and doesn't split a character", () => {
+    const name = safeFilename(`${"😀".repeat(150)}.pdf`);
+    expect(name).toBe(`${"😀".repeat(49)}.pdf`);
   });
 });
