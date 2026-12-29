@@ -55,12 +55,6 @@ describe("loadConfig — stdio mode (--stdio flag)", () => {
     });
   });
 
-  it.each([["a@example.com"], [["not an address"]], [[1]]])("rejects invalid aliases: %j", (aliases) => {
-    mockedExists.mockReturnValue(true);
-    mockedRead.mockReturnValue(JSON.stringify({ accounts: [{ name: "Home", aliases }] }));
-    withStdioFlag(() => expect(() => loadConfig()).toThrow('aliases for account "Home"'));
-  });
-
   it("merges config file accounts", () => {
     mockedExists.mockReturnValue(true);
     mockedRead.mockReturnValue(

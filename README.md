@@ -113,15 +113,13 @@ Sending is off until you add an `smtp` block to an account in `config.json`. It 
 
 At most 20 emails can be sent in any hour, across all accounts. Set `maxSendsPerHour` at the top level of `config.json` to change this.
 
-### Sending from an alias
+### Sending address
 
-List the account's other addresses in its `aliases`. IMAP can't look them up, and your provider must already allow the account to send from them. An address that only receives mail through a catch-all may not be able to send.
+Replies come from the address the email was received on, including aliases, with nothing to configure. New drafts and forwards come from the account's `user`. Every compose tool also takes a `from` address, and returns the one it used.
 
-```json
-"aliases": ["hello@example.com", "family@example.com"]
-```
+IMAP can't list an account's aliases, so a chosen address is accepted once the account has sent mail from it or received mail on it. Your mail provider makes the final check when the draft is sent.
 
-Replies come from the address the original was sent to when it is the account's `user` or one of its `aliases`, and otherwise from `user`. The compose tools also take a `from` address, which must be one of these. `list_accounts` shows them, and searches for your own mail include them.
+If a message doesn't show which address it was received on, for example when it reached an alias you have never sent from through a group email, the reply comes from `user`. Pass `from` to change it.
 
 ### Managing
 

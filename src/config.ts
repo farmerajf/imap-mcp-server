@@ -1,7 +1,6 @@
 import { readFileSync, existsSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
-import { isValidAddress, uniqueAddresses } from "./imap/addresses.js";
 
 export type TransportMode = "stdio" | "http";
 
@@ -24,11 +23,6 @@ export interface ImapAccountConfig {
   secure?: boolean;
   user: string;
   password: string;
-  /**
-   * Other addresses that deliver to this account and that it may send from.
-   * IMAP has no way to look these up, so they have to be listed.
-   */
-  aliases?: string[];
   draftsMailbox?: string;
   sentMailbox?: string;
   trashMailbox?: string;
@@ -87,11 +81,6 @@ export function loadConfig(configPath?: string): Config {
   return applyDefaults(config);
 }
 
-/** Every address the account can send from, main address first. */
-export function ownAddresses(account: ImapAccountConfig): string[] {
-  return uniqueAddresses([account.user, ...(account.aliases ?? [])]);
-}
-
 export function findAccount(
   config: Config,
   name?: string,
@@ -132,13 +121,6 @@ function applyDefaults(config: Partial<Config> & { signIn?: unknown }): Config {
   const maxSendsPerHour = config.maxSendsPerHour ?? 20;
   if (!Number.isInteger(maxSendsPerHour) || maxSendsPerHour < 0) {
     throw new Error("Config maxSendsPerHour must be a whole number, 0 or more");
-  }
-
-  for (const { name, aliases } of config.accounts ?? []) {
-    if (aliases === undefined) continue;
-    if (!Array.isArray(aliases) || !aliases.every((a) => typeof a === "string" && isValidAddress(a))) {
-      throw new Error(`Config aliases for account "${name}" must be a list of email addresses`);
-    }
   }
 
   return {

@@ -14,7 +14,6 @@ vi.mock("../../smtp.js", async (importOriginal) => ({
 
 import { decodeMessageRef, encodeMessageRef, withClient, withMailbox } from "../../imap/client.js";
 import { createDraft, forwardMessage, replyToMessage } from "../../imap/compose.js";
-import { searchMessages } from "../../imap/messages.js";
 import { prepareForSending, sendDraft } from "../../imap/send.js";
 import { DeliveryUnknownError, sendRaw } from "../../smtp.js";
 
@@ -24,6 +23,7 @@ const config: Config = {
   port: 0,
   maxResults: 50,
   attachmentsDirectory: "/tmp",
+  excludeSearchMailboxes: ["Junk"],
   accounts: [
     {
       name: "iCloud",
@@ -68,9 +68,24 @@ beforeEach(() => {
   imap.messageDelete.mockImplementation(async (uid: string) => store.delete(`${selected}/${uid}`));
   const client = {
     ...imap,
-    async *fetch(uid: string) {
-      const source = store.get(`${selected}/${uid}`);
-      if (source) yield { uid: Number(uid), source };
+    list: async () =>
+      ["INBOX", "Archive", "Junk", "Sent Messages", "Drafts"].map((path) => ({ path, flags: new Set() })),
+    /** Like a real server, matches part of an address. */
+    async search(criteria: { from?: string; to?: string }) {
+      const [name, value] = Object.entries(criteria)[0];
+      return [...store]
+        .filter(([key]) => key.startsWith(`${selected}/`))
+        .filter(([, raw]) => new RegExp(`^${name}:.*${value}`, "im").test(raw.toString().split("\r\n\r\n")[0]))
+        .map(([key]) => Number(key.split("/")[1]));
+    },
+    async *fetch(uids: string | number[]) {
+      for (const uid of [uids].flat()) {
+        const source = store.get(`${selected}/${uid}`);
+        if (!source) continue;
+        const from = (await simpleParser(source)).from?.value;
+        const headers = Buffer.from(source.toString().split("\r\n\r\n")[0] + "\r\n\r\n");
+        yield { uid: Number(uid), source, headers, envelope: { from } };
+      }
     },
   };
   vi.mocked(withClient).mockImplementation(async (_account, fn) => fn(client as never));
@@ -165,89 +180,87 @@ describe("replyToMessage", () => {
 });
 
 describe("sender address", () => {
-  const aliased: Config = {
-    ...config,
-    accounts: [
-      { ...config.accounts[0], aliases: ["family@example.org", "shop@example.org"] },
-      { ...config.accounts[1], aliases: ["other@example.net"] },
-    ],
-  };
-  const fromHeader = async () => (await simpleParser(inMailbox("Drafts")[0])).from!.value[0].address;
-  const reply = (id: string, extra = {}) =>
-    replyToMessage({ messageId: id, body: "Yes", ...extra }, aliased);
+  const reply = (id: string, extra = {}) => replyToMessage({ messageId: id, body: "Yes", ...extra }, config);
+  const draft = (extra = {}) =>
+    createDraft({ to: ["z@example.com"], subject: "x", body: "x", ...extra }, config);
+  const sentFrom = (address: string) => put("Sent Messages", `From: ${address}`, "To: x@example.com", "", "x");
 
   it.each([
-    ["To", ["To: Family <FAMILY@example.org>"], "family@example.org"],
-    ["Cc", ["To: bob@example.com", "Cc: shop@example.org"], "shop@example.org"],
+    ["an alias never sent from", ["To: Family <FAMILY@example.org>"], "family@example.org"],
     ["the main address", ["To: me@example.com"], "me@example.com"],
-    ["an unknown address", ["To: list@example.com"], "me@example.com"],
+    ["the main address in Cc", ["To: bob@example.com", "Cc: me@example.com"], "me@example.com"],
+    ["an alias among others", ["To: bob@example.com", "Cc: used@example.org"], "used@example.org"],
+    ["an alias listed before the main address", ["To: used@example.org, me@example.com"], "used@example.org"],
+    ["others only", ["To: bob@example.com, carol@example.com"], "me@example.com"],
+    ["a mailing list", ["To: list@example.com", "List-Post: <mailto:list@example.com>"], "me@example.com"],
+    ["the sender, with the user in BCC", ["To: a@example.com"], "me@example.com"],
+    ["a Sign in with Apple address", ["To: abc@privaterelay.appleid.com"], "me@example.com"],
     ["nobody", [], "me@example.com"],
-  ])("replies from the address the original was sent to: %s", async (_name, headers, expected) => {
+    ["a list, with a delivery header", ["Delivered-To: shop@example.org", "To: list@example.com", "List-Post: x"], "shop@example.org"],
+    ["several, with a delivery header", ["Original-recipient: rfc822;shop@example.org", "To: bob@example.com, shop@example.org"], "shop@example.org"],
+    ["others, with conflicting delivery headers", ["Delivered-To: boss@example.com", "Delivered-To: x@example.org", "To: b@example.com, c@example.com"], "me@example.com"],
+    ["an alias, with the main address as delivery header", ["Delivered-To: me@example.com", "To: family@example.org"], "family@example.org"],
+  ])("replies from the address the original was received on: %s", async (_name, headers, expected) => {
+    sentFrom("used@example.org");
     const id = put("INBOX", "From: a@example.com", ...headers, "", "?");
     expect((await reply(id)).data!.from).toBe(expected);
-    expect(await fromHeader()).toBe(expected);
+    expect((await simpleParser(inMailbox("Drafts")[0])).from!.value[0].address).toBe(expected);
   });
 
   it("follows up on the user's own message from the address it was sent from", async () => {
-    const id = put("Sent Messages", "From: shop@example.org", "To: bob@example.com", "", "Hi");
-    expect((await reply(id)).data!.from).toBe("shop@example.org");
+    const lines = ["From: shop@example.org", "To: bob@example.com", "", "Hi"];
+    expect((await reply(put("Sent Messages", ...lines))).data!.from).toBe("shop@example.org");
+    expect((await reply(put("Archive", ...lines))).data!.from).toBe("shop@example.org");
   });
 
-  it("reply_all leaves out all of the user's addresses", async () => {
-    const id = put("INBOX", "From: a@example.com", "To: family@example.org, bob@example.com", "Cc: me@example.com, Shop@example.org", "", "?");
+  it("reply_all leaves out the user's addresses", async () => {
+    sentFrom("used@example.org");
+    const id = put("INBOX", "From: a@example.com", "Delivered-To: family@example.org", "To: family@example.org, bob@example.com", "Cc: me@example.com, Used@example.org", "", "?");
     expect((await reply(id, { replyAll: true })).data!.recipients).toEqual(["a@example.com", "bob@example.com"]);
   });
 
-  it("uses an explicit from address in replies, forwards and new drafts", async () => {
-    const id = put("INBOX", "From: a@example.com", "To: family@example.org", "", "?");
-    const from = "Shop@example.org";
-    expect((await reply(id, { from })).data!.from).toBe("shop@example.org");
-    expect((await forwardMessage({ messageId: id, to: ["z@example.com"], from }, aliased)).data!.from).toBe("shop@example.org");
-    expect((await createDraft({ to: ["z@example.com"], subject: "x", body: "x", from }, aliased)).data!.from).toBe("shop@example.org");
+  it("accepts an address the account has sent from", async () => {
+    sentFrom("used@example.org");
+    const from = "used@example.org";
+    const id = put("INBOX", "From: a@example.com", "To: me@example.com", "", "?");
+    expect((await reply(id, { from })).data!.from).toBe(from);
+    expect((await forwardMessage({ messageId: id, to: ["z@example.com"], from }, config)).data!.from).toBe(from);
+    expect((await draft({ from })).data!.from).toBe(from);
   });
 
-  it("creates a draft in the account that owns the from address", async () => {
-    const draft = { to: ["z@example.com"], subject: "x", body: "x", from: "other@example.net" };
-    const result = await createDraft(draft, aliased);
-    expect(decodeMessageRef(result.data!.draftId!)!.account).toBe("NoSmtp");
-    expect((await createDraft({ ...draft, fromAccount: "iCloud" }, aliased)).error).toContain("Cannot send from");
+  it("accepts an address the account has received mail on", async () => {
+    put("Archive", "From: a@example.com", "To: family@example.org", "", "?");
+    put("INBOX", "From: a@example.com", "Delivered-To: shop@example.org", "To: shop@example.org, bob@example.com", "", "?");
+    expect((await draft({ from: "family@example.org" })).data!.from).toBe("family@example.org");
+    expect((await draft({ from: "shop@example.org" })).data!.from).toBe("shop@example.org");
   });
 
-  it("refuses an address the account doesn't own, and saves nothing", async () => {
-    const id = put("INBOX", "From: a@example.com", "To: family@example.org", "", "?");
-    for (const from of ["boss@example.com", "", "shop@example.org\r\nBcc: x@example.com"]) {
+  it("refuses other people's addresses, and saves nothing", async () => {
+    put("INBOX", "From: a@example.com", "To: me@example.com, boss@example.com", "", "group email");
+    put("Archive", "From: me@example.com", "To: boss@example.com", "", "the user's own mail");
+    put("Junk", "From: a@example.com", "To: boss@example.com", "", "spam");
+    sentFrom("bigboss@example.com");
+    const id = put("INBOX", "From: a@example.com", "To: me@example.com", "", "?");
+    for (const from of ["boss@example.com", "a@example.com", "", "me@example.com\r\nBcc: x@example.com"]) {
       const results = [
         await reply(id, { from }),
-        await forwardMessage({ messageId: id, to: ["z@example.com"], from }, aliased),
-        await createDraft({ to: ["z@example.com"], subject: "x", body: "x", from }, aliased),
+        await forwardMessage({ messageId: id, to: ["z@example.com"], from }, config),
+        await draft({ from }),
       ];
       for (const result of results) expect(result.error).toContain("Cannot send from");
     }
     expect(inMailbox("Drafts")).toEqual([]);
   });
 
-  it("finds the user's own mail sent from any of their addresses", async () => {
-    const search = vi.fn(async (criteria: { from?: string }) =>
-      !criteria.from ? [1, 2, 3] : criteria.from === "shop@example.org" ? [2] : [],
-    );
-    const client = {
-      search,
-      list: async () => [{ path: "Sent Messages", flags: new Set() }],
-      async *fetch(uids: number[]) {
-        for (const uid of uids) yield { uid, envelope: { subject: `Message ${uid}` }, flags: new Set() };
-      },
-    };
-    vi.mocked(withClient).mockImplementation(async (_account, fn) => fn(client as never));
-    vi.mocked(withMailbox).mockImplementation(async (_account, _mailbox, fn) => fn(client as never));
-    const result = await searchMessages({ fromMe: true, account: "iCloud" }, aliased);
-    expect(result.data!.messages.map((m) => m.subject)).toEqual(["Message 2"]);
+  it("creates a draft in the account that owns the from address", async () => {
+    const from = "no@example.com";
+    expect(decodeMessageRef((await draft({ from })).data!.draftId!)!.account).toBe("NoSmtp");
+    expect((await draft({ from, fromAccount: "iCloud" })).error).toContain("Cannot send from");
   });
 
   it("sends an alias reply with the alias as header and envelope sender", async () => {
     const id = put("INBOX", "From: a@example.com", "To: family@example.org", "", "?");
-    const draft = (await reply(id)).data!;
-    const result = await sendDraft({ draftId: draft.draftId!, recipients: draft.recipients }, aliased);
-    expect(result.success).toBe(true);
+    expect((await send((await reply(id)).data!)).success).toBe(true);
     const [, envelope, raw] = vi.mocked(sendRaw).mock.calls[0];
     expect(envelope.from).toBe("family@example.org");
     expect(raw.toString()).toMatch(/^From: family@example.org\r$/m);

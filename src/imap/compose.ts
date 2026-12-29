@@ -1,10 +1,11 @@
 import { createTransport } from "nodemailer";
 import type { Config, ImapAccountConfig } from "../config.js";
-import { findAccount, ownAddresses } from "../config.js";
+import { findAccount } from "../config.js";
 import type { JXAResult } from "../types.js";
-import { addressList, allRecipients, findAddress } from "./addresses.js";
+import { addressList, allRecipients } from "./addresses.js";
 import { withClient, withMailbox, decodeMessageRef, encodeMessageRef } from "./client.js";
 import { parseMessage } from "./parse.js";
+import { canSendFrom, replySender } from "./sender.js";
 
 async function buildRawMessage(options: Parameters<ReturnType<typeof createTransport>["sendMail"]>[0]): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -54,16 +55,14 @@ async function buildRaw(options: {
   });
 }
 
-/** The requested sender as configured, or an error if the account can't send from it. */
-function checkedSender(account: ImapAccountConfig, from: string): string {
-  const own = ownAddresses(account);
-  const match = findAddress(own, from);
-  if (!match) {
+/** The requested sender, or an error if nothing shows that it belongs to the account. */
+async function checkedSender(account: ImapAccountConfig, from: string, config: Config): Promise<string> {
+  if (!(await canSendFrom(account, from, config))) {
     throw new Error(
-      `Cannot send from ${from}. Account "${account.name}" can send from ${own.join(", ")}. The user can add other addresses to its "aliases" in config.json`,
+      `Cannot send from ${from}: account "${account.name}" has not sent mail from it or received mail on it`,
     );
   }
-  return match;
+  return from.trim();
 }
 
 export interface DraftResult {
@@ -113,14 +112,17 @@ export async function createDraft(
 ): Promise<JXAResult<DraftResult>> {
   try {
     const { from } = params;
-    const owner =
-      from !== undefined && params.fromAccount === undefined
-        ? config.accounts.find((a) => findAddress(ownAddresses(a), from))
-        : undefined;
-    const account = owner ?? findAccount(config, params.fromAccount);
+    let account = findAccount(config, params.fromAccount);
+    if (from !== undefined && params.fromAccount === undefined) {
+      for (const candidate of config.accounts) {
+        if (!(await canSendFrom(candidate, from, config))) continue;
+        account = candidate;
+        break;
+      }
+    }
 
     const raw = await buildRaw({
-      from: from === undefined ? account.user : checkedSender(account, from),
+      from: from === undefined ? account.user : await checkedSender(account, from, config),
       to: params.to.join(", "),
       cc: params.cc?.join(", "),
       bcc: params.bcc?.join(", "),
@@ -142,7 +144,7 @@ export async function replyToMessage(
     messageId: string;
     body: string;
     replyAll?: boolean;
-    /** One of the account's own addresses. Defaults to the one the original was sent to. */
+    /** One of the account's own addresses. Defaults to the one the original was received on. */
     from?: string;
     isHtml?: boolean;
   },
@@ -173,22 +175,18 @@ export async function replyToMessage(
     const refList = Array.isArray(existingRefs) ? existingRefs : [existingRefs];
     const references = [...refList, originalMessageId].filter(Boolean).join(" ");
 
-    // Answer from the address the original was sent to, or, when following up
-    // on the user's own message, the address it was sent from.
-    const own = ownAddresses(account);
+    const sender = await replySender(account, ref.mailbox, original);
     const from =
-      params.from === undefined
-        ? [...allRecipients(original), ...addressList(original.from)]
-            .map((address) => findAddress(own, address))
-            .find((address) => address !== undefined) ?? account.user
-        : checkedSender(account, params.from);
+      params.from === undefined || params.from.trim().toLowerCase() === sender.from.toLowerCase()
+        ? sender.from
+        : await checkedSender(account, params.from, config);
 
     // Reply-To is where the sender asked for replies to go
     const replyTo = addressList(original.replyTo);
     const to = replyTo.length > 0 ? replyTo : addressList(original.from);
     const cc: string[] = [];
     if (params.replyAll) {
-      const seen = new Set([...own, ...to].map((a) => a.toLowerCase()));
+      const seen = new Set([...sender.own, from, ...to].map((a) => a.toLowerCase()));
       const addOthers = (target: string[], found: string[]) => {
         for (const addr of found) {
           if (seen.has(addr.toLowerCase())) continue;
@@ -270,7 +268,7 @@ export async function forwardMessage(
     ].join("\n");
 
     const raw = await buildRaw({
-      from: params.from === undefined ? account.user : checkedSender(account, params.from),
+      from: params.from === undefined ? account.user : await checkedSender(account, params.from, config),
       to: params.to.join(", "),
       subject,
       text: forwardedText,

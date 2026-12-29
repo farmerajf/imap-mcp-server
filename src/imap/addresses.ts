@@ -15,12 +15,6 @@ export function uniqueAddresses(list: string[]): string[] {
   return [...new Map(list.map((a) => [a.trim().toLowerCase(), a.trim()])).values()];
 }
 
-/** The entry in the list that is this address, ignoring case. */
-export function findAddress(list: string[], address: string): string | undefined {
-  const wanted = address.trim().toLowerCase();
-  return list.find((a) => a.toLowerCase() === wanted);
-}
-
 /** Everyone a message is addressed to: To, CC and BCC. */
 export function allRecipients(mail: ParsedMail): string[] {
   return uniqueAddresses([

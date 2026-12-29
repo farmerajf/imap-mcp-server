@@ -39,7 +39,7 @@ export function createServer(config: Config): McpServer {
   // list_accounts
   server.tool(
     "list_accounts",
-    "List all configured mail accounts. aliases holds every address an account can send from.",
+    "List all configured mail accounts.",
     {},
     { readOnlyHint: true, openWorldHint: false },
     async () => {
@@ -191,7 +191,7 @@ export function createServer(config: Config): McpServer {
       cc: z.array(z.string()).optional().describe("CC recipients"),
       bcc: z.array(z.string()).optional().describe("BCC recipients"),
       from_account: z.string().optional().describe("Account to send from (defaults to first account)"),
-      from: z.string().optional().describe("Address to send from. Must be one of the account's aliases in list_accounts. Defaults to the account's main address."),
+      from: z.string().optional().describe("Address to send from. Must be an address the account has sent from or received mail on. Defaults to the account's main address."),
       is_html: z.boolean().optional().describe("Whether body is HTML"),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -222,7 +222,7 @@ export function createServer(config: Config): McpServer {
       message_id: z.string().describe("Opaque message ID from list_messages or search_messages"),
       body: z.string().describe("Reply body text"),
       reply_all: z.boolean().optional().describe("Reply to all recipients"),
-      from: z.string().optional().describe("Address to send from. Must be one of the account's aliases in list_accounts. Defaults to the address the original was sent to if it is one of them, otherwise the account's main address."),
+      from: z.string().optional().describe("Address to send from. Must be an address the account has sent from or received mail on. Defaults to the address the original was received on."),
       is_html: z.boolean().optional().describe("Whether body is HTML"),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -244,7 +244,7 @@ export function createServer(config: Config): McpServer {
       message_id: z.string().describe("Opaque message ID from list_messages or search_messages"),
       to: z.array(z.string()).describe("Forward recipient addresses"),
       body: z.string().optional().describe("Text to prepend above the forwarded message"),
-      from: z.string().optional().describe("Address to send from. Must be one of the account's aliases in list_accounts. Defaults to the account's main address."),
+      from: z.string().optional().describe("Address to send from. Must be an address the account has sent from or received mail on. Defaults to the account's main address."),
       is_html: z.boolean().optional().describe("Whether body is HTML"),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },

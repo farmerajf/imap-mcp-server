@@ -44,13 +44,6 @@ describe("listAccounts", () => {
     expect(result.data![0].aliases).toContain("adam@me.com");
   });
 
-  it("lists configured aliases after the main address, without duplicates", async () => {
-    const accounts = [{ ...config.accounts[0], aliases: ["a@example.com", "Adam@me.com"] }];
-    const result = await listAccounts({ ...config, accounts });
-    expect(result.data![0].aliases).toHaveLength(2);
-    expect(result.data![0].aliases[1]).toBe("a@example.com");
-  });
-
   it("returns empty list when no accounts configured", async () => {
     const empty: Config = { ...config, accounts: [] };
     const result = await listAccounts(empty);

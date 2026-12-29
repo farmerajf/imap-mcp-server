@@ -38,6 +38,7 @@ HTTP mode requires `port` and an https `publicUrl`. It listens on `host` (defaul
   - `mailboxes.ts` — mailbox listing and summary (concurrent STATUS)
   - `messages.ts` — list, get, search, move, mark, delete
   - `compose.ts` — create_draft, reply_to_message, forward_message (APPEND to Drafts)
+  - `sender.ts` — which address a draft comes from, and whether it belongs to the account
   - `send.ts` — send_draft (validates the draft, delivers it, files the sent copy)
   - `attachments.ts` — download attachments
   - `save-file.ts` — confines saved files to `attachmentsDirectory`
@@ -51,7 +52,7 @@ HTTP mode requires `port` and an https `publicUrl`. It listens on `host` (defaul
 - One persistent ImapFlow client per account (lazy connect, kept alive)
 - Message IDs are opaque base64url-encoded refs (`account + mailbox + uid`) so callers never need to pass account/mailbox separately to move/mark/delete/reply/forward
 - All compose tools create drafts only (IMAP APPEND). `send_draft` is the only tool that sends, so clients can require approval for it alone
-- Senders are limited to `ownAddresses` (`user` plus `aliases`). Replies default to the one the original was sent to
+- Replies come from the address the original was received on, and any other sender must pass `canSendFrom`. Aliases are worked out from the mail itself, never from a configured list
 - `send_draft` only accepts messages in the drafts mailbox, and the caller must repeat the draft's recipients
 - Sending is capped by `maxSendsPerHour` (default 20, all accounts, in memory), counted before delivery
 - Once SMTP has accepted a message, later failures are reported as warnings, never errors, so callers don't retry and send twice
@@ -83,7 +84,6 @@ HTTP mode requires `port` and an https `publicUrl`. It listens on `host` (defaul
       "secure": true,
       "user": "you@icloud.com",
       "password": "app-specific-password",
-      "aliases": ["hello@example.com"],
       "draftsMailbox": "Drafts",
       "sentMailbox": "Sent Messages",
       "trashMailbox": "Deleted Messages",
@@ -92,8 +92,6 @@ HTTP mode requires `port` and an https `publicUrl`. It listens on `host` (defaul
   ]
 }
 ```
-
-`aliases` is optional and lists the other addresses the account can send from.
 
 `smtp` is optional, and sending is disabled for accounts without it. It uses the account's `user` and `password` unless `smtp.user` or `smtp.password` is set. Port 465 uses TLS from the start; any other port must support STARTTLS. Set `saveToSent: false` if the provider files sent mail itself (e.g. Gmail).
 
