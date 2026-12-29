@@ -1,4 +1,4 @@
-import type { Config } from "../config.js";
+import { ownAddresses, type Config } from "../config.js";
 import type { JXAResult, MailAccount } from "../types.js";
 
 export async function listAccounts(
@@ -8,7 +8,7 @@ export async function listAccounts(
     const accounts: MailAccount[] = config.accounts.map((a) => ({
       name: a.name,
       email: a.user,
-      aliases: [a.user],
+      aliases: ownAddresses(a),
       enabled: true,
       accountType: "IMAP",
     }));

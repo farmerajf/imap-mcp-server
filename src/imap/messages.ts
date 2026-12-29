@@ -1,6 +1,6 @@
 import type { ImapFlow } from "imapflow";
 import type { Config, ImapAccountConfig } from "../config.js";
-import { findAccount } from "../config.js";
+import { findAccount, ownAddresses } from "../config.js";
 import type { JXAResult, MessageSummary, MessageDetail, Attachment } from "../types.js";
 import { buildMailDeepLink, stripMessageIdBrackets, stripHtml, htmlToText, truncate } from "../utils.js";
 import {
@@ -365,8 +365,8 @@ export async function searchMessages(
     const effectiveDateFrom =
       params.dateFrom ?? (!params.allTime ? new Date(Date.now() - THIRTY_DAYS_MS).toISOString() : undefined);
 
-    const ownAddresses = params.fromMe
-      ? config.accounts.map((a) => a.user.toLowerCase())
+    const myAddresses = params.fromMe
+      ? config.accounts.flatMap(ownAddresses).map((a) => a.toLowerCase())
       : [];
 
     const accounts = params.account
@@ -437,9 +437,9 @@ export async function searchMessages(
               }
 
               // fromMe: union of own-address FROM searches, then intersect
-              if (params.fromMe && ownAddresses.length > 0) {
+              if (params.fromMe && myAddresses.length > 0) {
                 const fromMeSet = new Set<number>();
-                for (const addr of ownAddresses) {
+                for (const addr of myAddresses) {
                   const raw = await client.search({ from: addr }, { uid: true });
                   for (const u of (raw || [])) fromMeSet.add(u);
                 }
