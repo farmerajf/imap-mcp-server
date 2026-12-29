@@ -109,7 +109,7 @@ export async function sendDraft(
 
     const draft = await parseMessage(source);
     const from = addressList(draft.from)[0];
-    if (!from) return { success: false, error: "Draft has no From address" };
+    if (!from || !isValidAddress(from)) return { success: false, error: "Draft has no valid From address" };
 
     const recipients = allRecipients(draft);
     if (recipients.length === 0) return { success: false, error: "Draft has no recipients" };

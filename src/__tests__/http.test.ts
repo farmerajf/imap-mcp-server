@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import type { Server } from "node:http";
+import { get, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,8 +9,10 @@ import type { Config } from "../config.js";
 import { createApp } from "../http.js";
 import { SessionStore } from "../sessions.js";
 import { TokenStore } from "../tokens.js";
+import { PasskeyStore } from "../passkeys.js";
+import { createAuthenticator } from "./helpers/authenticator.js";
 
-const PASSWORD = "correct horse battery staple";
+const ORIGIN = "http://localhost";
 const CLAUDE = "https://claude.ai/api/mcp/auth_callback";
 const HOUR = 60 * 60 * 1000;
 
@@ -18,6 +20,8 @@ let dir: string;
 let server: Server;
 let sessions: SessionStore;
 let base: string;
+let passkeys: PasskeyStore;
+let passkey: ReturnType<typeof createAuthenticator>;
 let clock: number;
 
 async function start(overrides: Partial<Config> = {}) {
@@ -25,7 +29,7 @@ async function start(overrides: Partial<Config> = {}) {
     transport: "http",
     port: 0,
     host: "127.0.0.1",
-    password: PASSWORD,
+    publicUrl: ORIGIN,
     attachmentsDirectory: dir,
     maxResults: 50,
     accounts: [],
@@ -33,7 +37,9 @@ async function start(overrides: Partial<Config> = {}) {
   };
   const now = () => clock;
   sessions = new SessionStore();
-  const app = createApp(config, sessions, new TokenStore(join(dir, "tokens.json"), PASSWORD, now), now);
+  passkeys = new PasskeyStore(join(dir, "passkeys.json"), now);
+  const tokens = new TokenStore(join(dir, "tokens.json"), (id) => passkeys.has(id), now);
+  const app = createApp(config, sessions, tokens, passkeys, now);
   await new Promise<void>((resolve) => {
     server = app.listen(0, "127.0.0.1", () => resolve());
   });
@@ -47,12 +53,25 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "imap-mcp-"));
   clock = Date.now();
   await start();
+  passkey = createAuthenticator({ origin: ORIGIN });
+  const { token } = passkeys.createEnrollment("test");
+  const options = await postJson("/oauth/passkey/enroll/options", { token });
+  const added = await postJson(
+    "/oauth/passkey/enroll/verify",
+    passkey.registration((await options.json()) as Parameters<typeof passkey.registration>[0]),
+    cookieFrom(options),
+  );
+  expect(added.status).toBe(200);
 });
 
-afterEach(async () => {
+async function stop() {
   await sessions.closeAll();
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
+}
+
+afterEach(async () => {
+  await stop();
   rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
@@ -69,18 +88,34 @@ function post(path: string, fields: Record<string, string>, headers: Record<stri
   });
 }
 
-function signIn(fields: Record<string, string> = {}, ip = "203.0.113.1") {
-  return post(
-    "/oauth/authorize",
-    { password: PASSWORD, redirect_uri: CLAUDE, code_challenge: challenge, client_id: "c1", ...fields },
-    { "X-Forwarded-For": ip },
-  );
+function postJson(path: string, body: unknown, headers: Record<string, string> = {}) {
+  return fetch(base + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: ORIGIN, ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+const cookieFrom = (res: Response) => ({ Cookie: res.headers.getSetCookie()[0].split(";")[0] });
+
+/** Sign in with the passkey. Gives the address the browser would be sent to. */
+async function signIn(fields: Record<string, string> = {}): Promise<{ status: number; redirect?: string }> {
+  const options = await postJson("/oauth/passkey/options", {
+    redirect_uri: CLAUDE,
+    code_challenge: challenge,
+    client_id: "c1",
+    ...fields,
+  });
+  if (!options.ok) return { status: options.status };
+  const assertion = passkey.assertion((await options.json()) as Parameters<typeof passkey.assertion>[0]);
+  const res = await postJson("/oauth/passkey/verify", assertion, cookieFrom(options));
+  return { status: res.status, ...((await res.json()) as { redirect?: string }) };
 }
 
 async function getCode(fields: Record<string, string> = {}): Promise<string> {
-  const res = await signIn(fields);
-  expect(res.status).toBe(302);
-  return new URL(res.headers.get("location")!).searchParams.get("code")!;
+  const { status, redirect } = await signIn(fields);
+  expect(status).toBe(200);
+  return new URL(redirect!).searchParams.get("code")!;
 }
 
 function exchange(code: string, fields: Record<string, string> = {}) {
@@ -117,7 +152,7 @@ function initialize(token?: string, path = "/mcp") {
 
 describe("redirect URI allowlist", () => {
   // Regression: a sign-in link with the attacker's own redirect_uri and PKCE
-  // challenge handed them a working token once the password was entered.
+  // challenge handed them a working token once the owner signed in.
   it.each([
     "https://evil.test/cb",
     "https://claude.ai.evil.test/api/mcp/auth_callback",
@@ -129,10 +164,8 @@ describe("redirect URI allowlist", () => {
     "https://chatgpt.com/connector/oauth/../../g/evil",
     "javascript:alert(1)",
     "",
-  ])("refuses %s, even with the right password", async (uri) => {
-    const res = await signIn({ redirect_uri: uri });
-    expect(res.status).toBe(400);
-    expect(res.headers.get("location")).toBeNull();
+  ])("refuses %s, even with the right passkey", async (uri) => {
+    expect(await signIn({ redirect_uri: uri })).toEqual({ status: 400 });
 
     const query = new URLSearchParams({ redirect_uri: uri, code_challenge: challenge });
     expect((await fetch(`${base}/oauth/authorize?${query}`)).status).toBe(400);
@@ -145,15 +178,14 @@ describe("redirect URI allowlist", () => {
     "http://localhost:3118/callback",
     "http://127.0.0.1:49152/callback",
   ])("accepts %s", async (uri) => {
-    const res = await signIn({ redirect_uri: uri });
-    expect(res.status).toBe(302);
-    expect(res.headers.get("location")!.startsWith(`${uri}?code=`)).toBe(true);
+    const { redirect } = await signIn({ redirect_uri: uri });
+    expect(redirect!.startsWith(`${uri}?code=`)).toBe(true);
   });
 
   it("accepts an extra URI from config, matched exactly", async () => {
-    server.close();
+    await stop();
     await start({ allowedRedirectUris: ["https://app.test/cb"] });
-    expect((await signIn({ redirect_uri: "https://app.test/cb" })).status).toBe(302);
+    expect((await signIn({ redirect_uri: "https://app.test/cb" })).status).toBe(200);
     expect((await signIn({ redirect_uri: "https://app.test/cb2" })).status).toBe(400);
   });
 
@@ -182,41 +214,23 @@ describe("sign-in page", () => {
     const res = await fetch(`${base}/oauth/authorize?${query}`);
     const html = await res.text();
     expect(html).toContain("<strong>claude.ai</strong>");
-    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<script>alert");
     expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
     expect(res.headers.get("x-frame-options")).toBe("DENY");
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
-  it("passes state back unchanged, also after a wrong password", async () => {
+  it("passes state back unchanged", async () => {
     const state = "a%2Fb+c/d=&é";
-    const retry = await (await signIn({ state, password: "wrong" })).text();
-    expect(retry).toContain('name="state" value="a%2Fb+c/d=&amp;é"');
-    const res = await signIn({ state });
-    expect(new URL(res.headers.get("location")!).searchParams.get("state")).toBe(state);
-  });
-});
-
-describe("password guessing", () => {
-  it("blocks a client after 5 failures, including the right password", async () => {
-    for (let i = 0; i < 5; i++) expect((await signIn({ password: `x${i}` })).status).toBe(401);
-    expect((await signIn()).status).toBe(429);
-    expect((await signIn({}, "203.0.113.2")).status).toBe(302);
-    clock += 15 * 60 * 1000;
-    expect((await signIn()).status).toBe(302);
+    const { redirect } = await signIn({ state });
+    expect(new URL(redirect!).searchParams.get("state")).toBe(state);
   });
 
-  it("can't be dodged by sending a fake X-Forwarded-For entry", async () => {
-    // The proxy appends the real address, so only the last entry counts
-    for (let i = 0; i < 5; i++) await signIn({ password: "x" }, `198.51.100.${i}, 203.0.113.1`);
-    expect((await signIn({}, "198.51.100.99, 203.0.113.1")).status).toBe(429);
-  });
-
-  it("caps guessing spread over many addresses", async () => {
-    for (let i = 0; i < 50; i++) await signIn({ password: "x" }, `203.0.113.${i}`);
-    expect((await signIn({}, "198.51.100.1")).status).toBe(429);
-    clock += HOUR;
-    expect((await signIn({}, "198.51.100.1")).status).toBe(302);
+  it("has no password form, and refuses a posted password", async () => {
+    const query = new URLSearchParams({ redirect_uri: CLAUDE, code_challenge: challenge });
+    expect(await (await fetch(`${base}/oauth/authorize?${query}`)).text()).not.toMatch(/password/i);
+    const res = await post("/oauth/authorize", { password: "x", redirect_uri: CLAUDE, code_challenge: challenge });
+    expect(res.status).toBe(404);
   });
 });
 
@@ -286,6 +300,31 @@ describe("MCP endpoint", () => {
     expect((await fetch(`${base}/`, { method: "DELETE", headers })).status).toBe(400);
   });
 
+  // Regression: any valid token could use, or end, a session opened by another sign-in
+  it("keeps each session to the sign-in that opened it", async () => {
+    const mine = await getTokens();
+    const other = await getTokens();
+    const id = (await initialize(mine.access_token)).headers.get("mcp-session-id")!;
+    const end = (token: string) =>
+      fetch(`${base}/mcp`, { method: "DELETE", headers: { Authorization: `Bearer ${token}`, "Mcp-Session-Id": id } });
+    expect((await end(other.access_token)).status).toBe(400);
+    // Refreshing keeps the sign-in, so the session carries on
+    const res = await post("/oauth/token", { grant_type: "refresh_token", refresh_token: mine.refresh_token });
+    const { access_token } = (await res.json()) as { access_token: string };
+    expect((await end(access_token)).status).toBe(200);
+  });
+
+  it.each([
+    ["https://evil.test", 403],
+    ["null", 403],
+    ["https://claude.ai", 401],
+    ["http://localhost:6274", 401],
+  ])("checks the Origin header: %s gets %i", async (origin, status) => {
+    for (const path of ["/", "/mcp", "/MCP/"]) {
+      expect((await fetch(base + path, { method: "POST", headers: { Origin: origin } })).status).toBe(status);
+    }
+  });
+
   it("rejects missing, wrong and refresh tokens", async () => {
     const { refresh_token } = await getTokens();
     for (const token of [undefined, "wrong", refresh_token]) {
@@ -293,6 +332,51 @@ describe("MCP endpoint", () => {
       expect(res.status).toBe(401);
       expect(res.headers.get("www-authenticate")).toContain("/.well-known/oauth-protected-resource");
     }
+  });
+});
+
+/** fetch can't change the Host header */
+function statusForHost(host: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    get(`${base}/health`, { headers: { Host: host } }, (res) => {
+      res.resume();
+      resolve(res.statusCode!);
+    }).on("error", reject);
+  });
+}
+
+describe("host names", () => {
+  it("answers only to its own names, so another site can't point its domain here", async () => {
+    await stop();
+    await start({ publicUrl: "https://mail.example.com" });
+    for (const host of ["mail.example.com", "localhost:3032", "127.0.0.1:3032", "[::1]:3032"]) {
+      expect(await statusForHost(host), host).toBe(200);
+    }
+    for (const host of ["evil.test", "evil.test:3032", "mail.example.com.evil.test", "localhost.evil.test"]) {
+      expect(await statusForHost(host), host).toBe(421);
+    }
+  });
+});
+
+describe("response headers", () => {
+  it("protects every response, including errors", async () => {
+    for (const path of ["/health", "/mcp", "/nowhere"]) {
+      const { headers } = await fetch(base + path);
+      expect(headers.get("strict-transport-security")).toContain("max-age=");
+      expect(headers.get("content-security-policy")).toContain("default-src 'none'");
+      expect(headers.get("cache-control")).toBe("no-store");
+    }
+  });
+});
+
+describe("revoking", () => {
+  it("lets a client end its own access", async () => {
+    const mine = await getTokens();
+    const other = await getTokens();
+    expect((await post("/oauth/revoke", { token: "unknown" })).status).toBe(200);
+    expect((await post("/oauth/revoke", { token: mine.refresh_token })).status).toBe(200);
+    expect((await initialize(mine.access_token)).status).toBe(401);
+    expect((await initialize(other.access_token)).status).toBe(200);
   });
 });
 
@@ -315,19 +399,12 @@ describe("error responses", () => {
 
 describe("public URL", () => {
   it("uses publicUrl from config rather than the Host header", async () => {
-    server.close();
+    await stop();
     await start({ publicUrl: "https://mail.example.com/" });
     const meta = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json();
     expect(meta).toMatchObject({
       issuer: "https://mail.example.com",
       token_endpoint: "https://mail.example.com/oauth/token",
     });
-  });
-
-  it("otherwise follows the proxy's scheme", async () => {
-    const res = await fetch(`${base}/.well-known/oauth-protected-resource`, {
-      headers: { "X-Forwarded-Proto": "https" },
-    });
-    expect(((await res.json()) as { resource: string }).resource).toBe(base.replace("http:", "https:"));
   });
 });

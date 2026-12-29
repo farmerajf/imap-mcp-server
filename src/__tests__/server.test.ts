@@ -5,7 +5,7 @@ import { createServer } from "../server.js";
 
 describe("send_draft tool", () => {
   it("is marked as destructive and requires a draft ID and recipients", async () => {
-    const server = createServer({ transport: "stdio", host: "127.0.0.1", port: 0, password: "", maxResults: 50, attachmentsDirectory: "/tmp", accounts: [] });
+    const server = createServer({ transport: "stdio", host: "127.0.0.1", port: 0, maxResults: 50, attachmentsDirectory: "/tmp", accounts: [] });
     const client = new Client({ name: "test", version: "1" });
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(a), client.connect(b)]);

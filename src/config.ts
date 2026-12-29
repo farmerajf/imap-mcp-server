@@ -4,9 +4,6 @@ import { join, resolve } from "path";
 
 export type TransportMode = "stdio" | "http";
 
-/** How people prove who they are on the HTTP sign-in page. */
-export type SignInMethod = "passkey" | "password";
-
 export interface SmtpConfig {
   host: string;
   port: number;
@@ -42,14 +39,7 @@ export interface Config {
    * speaks plain HTTP, so don't expose it directly to a network you don't trust.
    */
   host: string;
-  /**
-   * "passkey" turns password sign-in off: only a passkey added with
-   * `npm run passkeys -- add` can give a client access. Defaults to "password".
-   */
-  signIn?: SignInMethod;
-  /** Sign-in password. Only used, and only required, when signIn is "password". */
-  password: string;
-  /** Public origin, e.g. "https://imap-mcp.example.com". Otherwise taken from each request. */
+  /** The server's https origin, e.g. "https://imap-mcp.example.com". Required for HTTP. */
   publicUrl?: string;
   /** Extra OAuth callback URLs to accept, matched exactly. Claude, ChatGPT and localhost are built in. */
   allowedRedirectUris?: string[];
@@ -87,7 +77,7 @@ export function loadConfig(configPath?: string): Config {
   }
 
   const raw = readFileSync(resolvedPath, "utf-8");
-  const config = JSON.parse(raw) as Partial<Config>;
+  const config = JSON.parse(raw) as Partial<Config> & { signIn?: unknown };
   return applyDefaults(config);
 }
 
@@ -105,7 +95,7 @@ export function findAccount(
   return found;
 }
 
-function applyDefaults(config: Partial<Config>): Config {
+function applyDefaults(config: Partial<Config> & { signIn?: unknown }): Config {
   const transport: TransportMode = process.argv.includes("--stdio")
     ? "stdio"
     : "http";
@@ -114,22 +104,17 @@ function applyDefaults(config: Partial<Config>): Config {
     if (typeof config.port !== "number" || config.port <= 0) {
       throw new Error("Config must have a valid port number for HTTP mode");
     }
-    if (config.signIn !== undefined && config.signIn !== "passkey" && config.signIn !== "password") {
-      throw new Error('Config signIn must be "passkey" or "password"');
+    // Older configs may still say "passkey", which is now the only way to sign in
+    if (config.signIn !== undefined && config.signIn !== "passkey") {
+      throw new Error('Password sign-in has been removed. Delete "signIn" and the top-level "password" from config.json.');
     }
-    if (config.publicUrl !== undefined && !URL.canParse(config.publicUrl)) {
-      throw new Error("Config publicUrl must be a full URL, e.g. https://imap-mcp.example.com");
+    if ("password" in config) {
+      console.warn("[security] The top-level password in config.json is no longer used. Please delete it.");
     }
-    if (config.signIn === "passkey") {
-      // Passkeys are bound to one site, so the server has to know its own
-      // address rather than trust each request's Host header.
-      if (config.publicUrl === undefined || !isPasskeyOrigin(config.publicUrl)) {
-        throw new Error(
-          "Passkey sign-in needs publicUrl set to the server's https address, e.g. https://imap-mcp.example.com",
-        );
-      }
-    } else if (typeof config.password !== "string" || config.password.length === 0) {
-      throw new Error("Config must have a non-empty password for HTTP mode");
+    // Passkeys are bound to one site, so the server has to know its own
+    // address rather than trust each request's Host header.
+    if (config.publicUrl === undefined || !isPasskeyOrigin(config.publicUrl)) {
+      throw new Error("Config must have publicUrl set to the server's https address, e.g. https://imap-mcp.example.com");
     }
   }
 
@@ -142,8 +127,6 @@ function applyDefaults(config: Partial<Config>): Config {
     transport,
     port: config.port || 0,
     host: config.host || "127.0.0.1",
-    signIn: config.signIn ?? "password",
-    password: config.password || "",
     publicUrl: config.publicUrl,
     allowedRedirectUris: config.allowedRedirectUris,
     attachmentsDirectory: config.attachmentsDirectory
