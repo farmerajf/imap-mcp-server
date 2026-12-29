@@ -113,6 +113,14 @@ Sending is off until you add an `smtp` block to an account in `config.json`. It 
 
 At most 20 emails can be sent in any hour, across all accounts. Set `maxSendsPerHour` at the top level of `config.json` to change this.
 
+### Sending address
+
+Replies come from the address the email was received on, including aliases, with nothing to configure. New drafts and forwards come from the account's `user`. Every compose tool also takes a `from` address, and returns the one it used.
+
+IMAP can't list an account's aliases, so a chosen address is accepted once the account has sent mail from it or received mail on it. Your mail provider makes the final check when the draft is sent.
+
+If a message doesn't show which address it was received on, for example when it reached an alias you have never sent from through a group email, the reply comes from `user`. Pass `from` to change it.
+
 ### Managing
 
 | Tool | Description |

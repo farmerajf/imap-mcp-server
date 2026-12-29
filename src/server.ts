@@ -39,7 +39,7 @@ export function createServer(config: Config): McpServer {
   // list_accounts
   server.tool(
     "list_accounts",
-    "List all configured mail accounts",
+    "List all configured mail accounts.",
     {},
     { readOnlyHint: true, openWorldHint: false },
     async () => {
@@ -183,7 +183,7 @@ export function createServer(config: Config): McpServer {
   // create_draft
   server.tool(
     "create_draft",
-    "Create a new draft email saved to the Drafts mailbox. Does not send it. Returns a draftId and the recipients, which send_draft needs.",
+    "Create a new draft email saved to the Drafts mailbox. Does not send it. Returns the from address, plus the draftId and recipients that send_draft needs.",
     {
       to: z.array(z.string()).describe("Recipient email addresses"),
       subject: z.string().describe("Email subject"),
@@ -191,6 +191,7 @@ export function createServer(config: Config): McpServer {
       cc: z.array(z.string()).optional().describe("CC recipients"),
       bcc: z.array(z.string()).optional().describe("BCC recipients"),
       from_account: z.string().optional().describe("Account to send from (defaults to first account)"),
+      from: z.string().optional().describe("Address to send from. Must be an address the account has sent from or received mail on. Defaults to the account's main address."),
       is_html: z.boolean().optional().describe("Whether body is HTML"),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -203,6 +204,7 @@ export function createServer(config: Config): McpServer {
           cc: params.cc,
           bcc: params.bcc,
           fromAccount: params.from_account,
+          from: params.from,
           isHtml: params.is_html,
         },
         config,
@@ -215,17 +217,18 @@ export function createServer(config: Config): McpServer {
   // reply_to_message
   server.tool(
     "reply_to_message",
-    "Create a reply draft with correct threading headers, saved to Drafts. Does not send it. Returns a draftId and the recipients, which send_draft needs.",
+    "Create a reply draft with correct threading headers, saved to Drafts. Does not send it. Returns the from address, plus the draftId and recipients that send_draft needs.",
     {
       message_id: z.string().describe("Opaque message ID from list_messages or search_messages"),
       body: z.string().describe("Reply body text"),
       reply_all: z.boolean().optional().describe("Reply to all recipients"),
+      from: z.string().optional().describe("Address to send from. Must be an address the account has sent from or received mail on. Defaults to the address the original was received on."),
       is_html: z.boolean().optional().describe("Whether body is HTML"),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     async (params) => {
       const result = await replyToMessage(
-        { messageId: params.message_id, body: params.body, replyAll: params.reply_all, isHtml: params.is_html },
+        { messageId: params.message_id, body: params.body, replyAll: params.reply_all, from: params.from, isHtml: params.is_html },
         config,
       );
       if (!result.success) return errorResponse(result.error!);
@@ -236,17 +239,18 @@ export function createServer(config: Config): McpServer {
   // forward_message
   server.tool(
     "forward_message",
-    "Create a forward draft, saved to Drafts. Does not send it. The original's attachments are not included. Returns a draftId and the recipients, which send_draft needs.",
+    "Create a forward draft, saved to Drafts. Does not send it. The original's attachments are not included. Returns the from address, plus the draftId and recipients that send_draft needs.",
     {
       message_id: z.string().describe("Opaque message ID from list_messages or search_messages"),
       to: z.array(z.string()).describe("Forward recipient addresses"),
       body: z.string().optional().describe("Text to prepend above the forwarded message"),
+      from: z.string().optional().describe("Address to send from. Must be an address the account has sent from or received mail on. Defaults to the account's main address."),
       is_html: z.boolean().optional().describe("Whether body is HTML"),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     async (params) => {
       const result = await forwardMessage(
-        { messageId: params.message_id, to: params.to, body: params.body, isHtml: params.is_html },
+        { messageId: params.message_id, to: params.to, body: params.body, from: params.from, isHtml: params.is_html },
         config,
       );
       if (!result.success) return errorResponse(result.error!);

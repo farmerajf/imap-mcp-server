@@ -5,6 +5,7 @@ import type { JXAResult } from "../types.js";
 import { addressList, allRecipients } from "./addresses.js";
 import { withClient, withMailbox, decodeMessageRef, encodeMessageRef } from "./client.js";
 import { parseMessage } from "./parse.js";
+import { canSendFrom, replySender } from "./sender.js";
 
 async function buildRawMessage(options: Parameters<ReturnType<typeof createTransport>["sendMail"]>[0]): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -54,11 +55,23 @@ async function buildRaw(options: {
   });
 }
 
+/** The requested sender, or an error if nothing shows that it belongs to the account. */
+async function checkedSender(account: ImapAccountConfig, from: string, config: Config): Promise<string> {
+  if (!(await canSendFrom(account, from, config))) {
+    throw new Error(
+      `Cannot send from ${from}: account "${account.name}" has not sent mail from it or received mail on it`,
+    );
+  }
+  return from.trim();
+}
+
 export interface DraftResult {
   success: boolean;
   message: string;
   /** Pass to sendDraft. Absent if the server didn't report the new message's UID. */
   draftId?: string;
+  /** The address the draft will be sent from. */
+  from: string;
   /** Everyone the draft is addressed to, including CC and BCC. */
   recipients: string[];
 }
@@ -73,11 +86,13 @@ async function saveDraft(
     client.append(drafts, raw, ["\\Draft", "\\Seen"], new Date()),
   );
   const uid = appended ? appended.uid : undefined;
+  const parsed = await parseMessage(raw);
   return {
     success: true,
     message: `${label} created, not sent. Review it in the Drafts mailbox, or send it with send_draft`,
     ...(uid ? { draftId: encodeMessageRef(account.name, drafts, uid) } : {}),
-    recipients: allRecipients(await parseMessage(raw)),
+    from: addressList(parsed.from)[0] ?? account.user,
+    recipients: allRecipients(parsed),
   };
 }
 
@@ -89,15 +104,25 @@ export async function createDraft(
     cc?: string[];
     bcc?: string[];
     fromAccount?: string;
+    /** One of the account's own addresses. Without fromAccount, also picks the account. */
+    from?: string;
     isHtml?: boolean;
   },
   config: Config,
 ): Promise<JXAResult<DraftResult>> {
   try {
-    const account = findAccount(config, params.fromAccount);
+    const { from } = params;
+    let account = findAccount(config, params.fromAccount);
+    if (from !== undefined && params.fromAccount === undefined) {
+      for (const candidate of config.accounts) {
+        if (!(await canSendFrom(candidate, from, config))) continue;
+        account = candidate;
+        break;
+      }
+    }
 
     const raw = await buildRaw({
-      from: account.user,
+      from: from === undefined ? account.user : await checkedSender(account, from, config),
       to: params.to.join(", "),
       cc: params.cc?.join(", "),
       bcc: params.bcc?.join(", "),
@@ -119,6 +144,8 @@ export async function replyToMessage(
     messageId: string;
     body: string;
     replyAll?: boolean;
+    /** One of the account's own addresses. Defaults to the one the original was received on. */
+    from?: string;
     isHtml?: boolean;
   },
   config: Config,
@@ -148,12 +175,18 @@ export async function replyToMessage(
     const refList = Array.isArray(existingRefs) ? existingRefs : [existingRefs];
     const references = [...refList, originalMessageId].filter(Boolean).join(" ");
 
+    const sender = await replySender(account, ref.mailbox, original);
+    const from =
+      params.from === undefined || params.from.trim().toLowerCase() === sender.from.toLowerCase()
+        ? sender.from
+        : await checkedSender(account, params.from, config);
+
     // Reply-To is where the sender asked for replies to go
     const replyTo = addressList(original.replyTo);
     const to = replyTo.length > 0 ? replyTo : addressList(original.from);
     const cc: string[] = [];
     if (params.replyAll) {
-      const seen = new Set([account.user, ...to].map((a) => a.toLowerCase()));
+      const seen = new Set([...sender.own, from, ...to].map((a) => a.toLowerCase()));
       const addOthers = (target: string[], found: string[]) => {
         for (const addr of found) {
           if (seen.has(addr.toLowerCase())) continue;
@@ -171,7 +204,7 @@ export async function replyToMessage(
       : `Re: ${original.subject ?? ""}`;
 
     const raw = await buildRaw({
-      from: account.user,
+      from,
       to: to.join(", "),
       cc: cc.join(", ") || undefined,
       subject,
@@ -193,6 +226,8 @@ export async function forwardMessage(
     messageId: string;
     to: string[];
     body?: string;
+    /** One of the account's own addresses. Defaults to the main one. */
+    from?: string;
     isHtml?: boolean;
   },
   config: Config,
@@ -233,7 +268,7 @@ export async function forwardMessage(
     ].join("\n");
 
     const raw = await buildRaw({
-      from: account.user,
+      from: params.from === undefined ? account.user : await checkedSender(account, params.from, config),
       to: params.to.join(", "),
       subject,
       text: forwardedText,

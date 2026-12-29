@@ -38,6 +38,7 @@ HTTP mode requires `port` and an https `publicUrl`. It listens on `host` (defaul
   - `mailboxes.ts` — mailbox listing and summary (concurrent STATUS)
   - `messages.ts` — list, get, search, move, mark, delete
   - `compose.ts` — create_draft, reply_to_message, forward_message (APPEND to Drafts)
+  - `sender.ts` — which address a draft comes from, and whether it belongs to the account
   - `send.ts` — send_draft (validates the draft, delivers it, files the sent copy)
   - `attachments.ts` — download attachments
   - `save-file.ts` — confines saved files to `attachmentsDirectory`
@@ -51,6 +52,7 @@ HTTP mode requires `port` and an https `publicUrl`. It listens on `host` (defaul
 - One persistent ImapFlow client per account (lazy connect, kept alive)
 - Message IDs are opaque base64url-encoded refs (`account + mailbox + uid`) so callers never need to pass account/mailbox separately to move/mark/delete/reply/forward
 - All compose tools create drafts only (IMAP APPEND). `send_draft` is the only tool that sends, so clients can require approval for it alone
+- Replies come from the address the original was received on, and any other sender must pass `canSendFrom`. Aliases are worked out from the mail itself, never from a configured list
 - `send_draft` only accepts messages in the drafts mailbox, and the caller must repeat the draft's recipients
 - Sending is capped by `maxSendsPerHour` (default 20, all accounts, in memory), counted before delivery
 - Once SMTP has accepted a message, later failures are reported as warnings, never errors, so callers don't retry and send twice
