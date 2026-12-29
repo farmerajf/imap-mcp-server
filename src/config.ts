@@ -97,6 +97,11 @@ export function loadConfig(configPath?: string): Config {
   return applyDefaults(config);
 }
 
+/** Every address the account can send from, main address first. */
+export function ownAddresses(account: ImapAccountConfig): string[] {
+  return uniqueAddresses([account.user, ...(account.aliases ?? [])]);
+}
+
 export function findAccount(
   config: Config,
   name?: string,
@@ -109,11 +114,6 @@ export function findAccount(
   const found = config.accounts.find((a) => a.name === name);
   if (!found) throw new Error(`Account not found: ${name}`);
   return found;
-}
-
-/** Every address the account can send from, main address first. */
-export function ownAddresses(account: ImapAccountConfig): string[] {
-  return uniqueAddresses([account.user, ...(account.aliases ?? [])]);
 }
 
 function applyDefaults(config: Partial<Config>): Config {
