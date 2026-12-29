@@ -3,11 +3,6 @@ import { closeSync, openSync, readFileSync, renameSync, rmSync, statSync, writeF
 
 /** Relative to the working directory, like tokens.json */
 export const PASSKEYS_FILE = "./passkeys.json";
-/**
- * Stands in for the password that tokens are tied to. Switching between
- * password and passkey sign-in therefore signs out every client.
- */
-export const PASSKEY_TOKEN_BINDING = "passkey sign-in";
 export const MAX_PASSKEYS = 10;
 export const ENROLLMENT_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_ENROLLMENTS = 5;

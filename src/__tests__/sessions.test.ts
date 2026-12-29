@@ -22,16 +22,17 @@ describe("SessionStore", () => {
     const closed: string[] = [];
 
     const a = await makeSession(() => closed.push("a"));
-    store.add("a", a.transport, a.server);
+    store.add("a", "g", a.transport, a.server);
     now = 30 * 60 * 1000;
     const b = await makeSession(() => closed.push("b"));
-    store.add("b", b.transport, b.server);
+    store.add("b", "g", b.transport, b.server);
 
     now = HOUR + 1;
     expect(await store.sweep()).toBe(1);
     expect(closed).toEqual(["a"]);
-    expect(store.has("a")).toBe(false);
-    expect(store.has("b")).toBe(true);
+    expect(store.has("a", "g")).toBe(false);
+    expect(store.has("b", "g")).toBe(true);
+    expect(store.has("b", "other")).toBe(false);
   });
 
   it("does not expire a session while a request or stream is open", async () => {
@@ -39,7 +40,7 @@ describe("SessionStore", () => {
     const store = new SessionStore({ idleMs: HOUR, now: () => now });
     const s = await makeSession(() => {});
     const handleRequest = vi.spyOn(s.transport, "handleRequest").mockResolvedValue();
-    store.add("s", s.transport, s.server);
+    store.add("s", "g", s.transport, s.server);
 
     const res = new EventEmitter() as unknown as Response;
     await store.handle("s", {} as Request, res);
@@ -61,7 +62,7 @@ describe("SessionStore", () => {
     const closed: string[] = [];
     for (const id of ["a", "b"]) {
       const s = await makeSession(() => closed.push(id));
-      store.add(id, s.transport, s.server);
+      store.add(id, "g", s.transport, s.server);
     }
     await store.closeAll();
     expect(store.size).toBe(0);

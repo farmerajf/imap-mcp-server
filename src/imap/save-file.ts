@@ -1,8 +1,10 @@
+import { execFile } from "node:child_process";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-const MAX_NAME_LENGTH = 200;
+// File systems allow 255 bytes. This leaves room for a number added to the name.
+const MAX_NAME_BYTES = 200;
 
 function isInside(root: string, path: string): boolean {
   const rel = relative(root, path);
@@ -30,8 +32,35 @@ export function safeFilename(name: string | undefined): string {
     .replace(/^[.\s]+/, "")
     .trim();
   if (!cleaned) return "attachment";
-  const ext = extname(cleaned).slice(0, 20);
-  return basename(cleaned, extname(cleaned)).slice(0, MAX_NAME_LENGTH - ext.length) + ext;
+  const ext = truncateBytes(extname(cleaned), 40);
+  return truncateBytes(basename(cleaned, extname(cleaned)), MAX_NAME_BYTES - Buffer.byteLength(ext)) + ext;
+}
+
+/** Shorten to a number of UTF-8 bytes without splitting a character. */
+function truncateBytes(text: string, max: number): string {
+  let bytes = 0;
+  let out = "";
+  for (const char of text) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > max) break;
+    out += char;
+  }
+  return out;
+}
+
+/**
+ * Mark a file as downloaded, as browsers and Mail do, so macOS checks it for
+ * malware when it is opened. Files written by Node don't get this by themselves.
+ */
+async function quarantine(path: string): Promise<void> {
+  if (process.platform !== "darwin") return;
+  const value = `0083;${Math.floor(Date.now() / 1000).toString(16)};IMAP MCP;`;
+  await new Promise<void>((resolve) => {
+    execFile("/usr/bin/xattr", ["-w", "com.apple.quarantine", value, path], (err) => {
+      if (err) console.error("[attachments] Could not mark a file as downloaded:", err.message);
+      resolve();
+    });
+  });
 }
 
 /**
@@ -68,6 +97,7 @@ export async function saveNewFile(
     try {
       // "wx" fails if the path exists, and doesn't follow a symlink placed there
       await writeFile(path, content, { flag: "wx", mode: 0o600 });
+      await quarantine(path);
       return path;
     } catch (e: unknown) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 1000) throw e;

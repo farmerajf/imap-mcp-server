@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../config.js";
 import { createApp } from "../http.js";
-import { PASSKEY_TOKEN_BINDING, PasskeyStore } from "../passkeys.js";
+import { PasskeyStore } from "../passkeys.js";
 import { runPasskeysCommand } from "../passkeys-cli.js";
 import { SessionStore } from "../sessions.js";
 import { TokenStore } from "../tokens.js";
@@ -30,8 +30,6 @@ async function start(overrides: Partial<Config> = {}) {
     transport: "http",
     port: 0,
     host: "127.0.0.1",
-    signIn: "passkey",
-    password: "",
     publicUrl: ORIGIN,
     attachmentsDirectory: dir,
     maxResults: 50,
@@ -41,13 +39,8 @@ async function start(overrides: Partial<Config> = {}) {
   const now = () => clock;
   sessions = new SessionStore();
   passkeys = new PasskeyStore(join(dir, "passkeys.json"), now);
-  const tokens =
-    config.signIn === "passkey"
-      ? new TokenStore(join(dir, "tokens.json"), PASSKEY_TOKEN_BINDING, now, {
-          isCredentialActive: (id) => passkeys.has(id),
-        })
-      : new TokenStore(join(dir, "tokens.json"), config.password, now);
-  const app = createApp(config, sessions, tokens, now, passkeys);
+  const tokens = new TokenStore(join(dir, "tokens.json"), (id) => passkeys.has(id), now);
+  const app = createApp(config, sessions, tokens, passkeys, now);
   await new Promise<void>((resolve) => {
     server = app.listen(0, "127.0.0.1", () => resolve());
   });
@@ -261,18 +254,6 @@ describe("signing in with a passkey", () => {
     await getTokens(k);
   });
 
-  it("refuses a password, even the right one", async () => {
-    await stop();
-    await start({ password: "correct horse battery staple" });
-    const res = await fetch(base + "/oauth/authorize", {
-      method: "POST",
-      redirect: "manual",
-      body: new URLSearchParams({ ...authorizeParams, password: "correct horse battery staple" }),
-    });
-    expect(res.status).toBe(403);
-    expect(res.headers.get("location")).toBeNull();
-  });
-
   it("shows a passkey button, with a strict content security policy", async () => {
     await enroll(key());
     const res = await fetch(`${base}/oauth/authorize?${new URLSearchParams(authorizeParams)}`);
@@ -325,6 +306,64 @@ describe("signing in with a passkey", () => {
     expect(res.status).toBe(200);
     // The challenge was used up, so the same answer can't be sent again
     expect((await b.postJson("/oauth/passkey/verify", k.assertion(options))).status).toBe(400);
+  });
+
+  // Counters stay at 0 for iCloud Keychain, so only the challenge can stop this
+  it("refuses a replay that brings the original cookie back", async () => {
+    const k = createAuthenticator({ origin: ORIGIN, zeroCounter: true });
+    await enroll(k);
+    const b = browser();
+    const options = await json(await b.postJson("/oauth/passkey/options", authorizeParams));
+    const cookies = [...b.jar];
+    const assertion = k.assertion(options);
+    const replay = () => {
+      const copy = browser();
+      for (const [name, value] of cookies) copy.jar.set(name, value);
+      return copy.postJson("/oauth/passkey/verify", assertion);
+    };
+    const statuses = (await Promise.all([replay(), replay(), replay()])).map((r) => r.status);
+    expect(statuses.sort()).toEqual([200, 400, 400]);
+    expect((await replay()).status).toBe(400);
+  });
+
+  it("refuses a cookie that was changed or made up", async () => {
+    const k = key();
+    await enroll(k);
+    const b = browser();
+    const options = await json(await b.postJson("/oauth/passkey/options", authorizeParams));
+    const [[name, value]] = [...b.jar];
+    const [payload, mac] = value.split(".");
+    const entry = JSON.parse(Buffer.from(payload, "base64url").toString());
+    entry.params.redirectUri = "https://evil.example/cb";
+    const forged = Buffer.from(JSON.stringify(entry)).toString("base64url");
+    for (const cookie of [`${forged}.${mac}`, forged, `${forged}.`, `${payload}.${mac}.x`, `${payload}.AAAA`]) {
+      const attacker = browser();
+      attacker.jar.set(name, cookie);
+      expect((await attacker.postJson("/oauth/passkey/verify", k.assertion(options))).status).toBe(400);
+    }
+  });
+
+  // Regression: unfinished sign-ins were kept in a list of 1000, so requests
+  // from many addresses pushed out the owner's sign-in before they finished it
+  it("isn't disturbed by a flood of sign-ins from other addresses", async () => {
+    const k = key();
+    await enroll(k);
+    const b = browser();
+    const options = await json(await b.postJson("/oauth/passkey/options", authorizeParams));
+    for (let i = 0; i < 1100; i += 50) {
+      await Promise.all(
+        Array.from({ length: 50 }, (_, j) =>
+          browser().postJson("/oauth/passkey/options", authorizeParams, { "X-Forwarded-For": `2001:db8:0:${(i + j).toString(16)}::1` }),
+        ),
+      );
+    }
+    expect((await b.postJson("/oauth/passkey/verify", k.assertion(options))).status).toBe(200);
+  });
+
+  it("refuses details too long to fit in the cookie", async () => {
+    await enroll(key());
+    const long = { ...authorizeParams, state: "\u0001".repeat(1000) };
+    expect((await browser().postJson("/oauth/passkey/options", long)).status).toBe(400);
   });
 
   it("refuses a response for another browser's challenge", async () => {
@@ -470,38 +509,5 @@ describe("removing a passkey", () => {
       }),
     });
     expect(res.status).toBe(400);
-  });
-});
-
-describe("switching from password sign-in", () => {
-  it("signs out clients that signed in with the password", async () => {
-    await stop();
-    await start({ signIn: "password", password: "correct horse battery staple" });
-    const signIn = await fetch(base + "/oauth/authorize", {
-      method: "POST",
-      redirect: "manual",
-      body: new URLSearchParams({ ...authorizeParams, password: "correct horse battery staple" }),
-    });
-    const code = new URL(signIn.headers.get("location")!).searchParams.get("code")!;
-    const { access_token } = await json(
-      await fetch(base + "/oauth/token", {
-        method: "POST",
-        body: new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier }),
-      }),
-    );
-    expect((await initialize(access_token)).status).toBe(200);
-
-    await stop();
-    await start({ signIn: "passkey", password: "correct horse battery staple" });
-    expect((await initialize(access_token)).status).toBe(401);
-  });
-
-  it("lets a passkey be added before passkey sign-in is turned on", async () => {
-    await stop();
-    await start({ signIn: "password", password: "correct horse battery staple" });
-    await enroll(key());
-    expect(passkeys.count).toBe(1);
-    // ...but it can't sign in until signIn is "passkey"
-    expect((await browser().postJson("/oauth/passkey/options", authorizeParams)).status).toBe(404);
   });
 });

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-// Shared by the password and passkey sign-in pages.
+// Shared by the sign-in and passkey enrollment pages.
 
 export const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
@@ -29,11 +29,6 @@ export const PAGE_STYLES = `
     h1 { font-size: 1.2rem; margin-bottom: .25rem; }
     p  { font-size: .875rem; color: #666; margin-bottom: 1.5rem; }
     strong { color: #111; overflow-wrap: anywhere; }
-    label { display: block; font-size: .875rem; font-weight: 500; margin-bottom: .4rem; }
-    input[type=password] { width: 100%; padding: .6rem .8rem; border: 1px solid #ddd;
-                           border-radius: 8px; font-size: 1rem; outline: none; }
-    input[type=password]:focus { border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99,102,241,.15); }
-    .error { color: #dc2626; font-size: .875rem; margin-bottom: 1rem; }
     button { width: 100%; margin-top: 1rem; padding: .65rem; background: #6366f1;
              color: white; border: none; border-radius: 8px; font-size: 1rem;
              cursor: pointer; font-weight: 500; }

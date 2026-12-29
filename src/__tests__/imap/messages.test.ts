@@ -12,8 +12,8 @@ vi.mock("../../imap/client.js", async (importOriginal) => {
   };
 });
 
-import { withMailbox } from "../../imap/client.js";
-import { moveMessage, markMessage, deleteMessage } from "../../imap/messages.js";
+import { withClient, withMailbox } from "../../imap/client.js";
+import { deleteMessage, listMessages, markMessage, moveMessage, searchMessages } from "../../imap/messages.js";
 
 // Import the private helper by re-exporting it for testing — we test
 // buildOrTextCriteria indirectly via the exported search behaviour, but
@@ -28,7 +28,6 @@ const config: Config = {
   port: 0,
   host: "127.0.0.1",
   attachmentsDirectory: "/tmp",
-  password: "",
   maxResults: 50,
   accounts: [
     { name: "iCloud", host: "imap.mail.me.com", port: 993, user: "adam@me.com", password: "x" },
@@ -393,3 +392,45 @@ function computeEffectiveDateFrom(
 ): string | undefined {
   return dateFrom ?? (!allTime ? new Date(Date.now() - THIRTY_DAYS_MS).toISOString() : undefined);
 }
+
+describe("messages with a bad date", () => {
+  const internalDate = new Date("2026-12-26T01:00:00Z");
+  const message = (uid: number, date: unknown) => ({
+    uid,
+    internalDate,
+    flags: new Set<string>(),
+    envelope: { date, subject: `m${uid}`, from: [{ address: "eve@evil.test" }] },
+  });
+  const messages = [
+    message(1, new Date("2026-12-25T00:00:00Z")),
+    // What imapflow gives for a Date header it can't read
+    message(2, "not a date at all"),
+    message(3, new Date(Number.NaN)),
+  ];
+  const client = {
+    search: async () => [1, 2, 3],
+    async *fetch() {
+      yield* messages;
+    },
+  };
+  beforeEach(() => {
+    mockedWithMailbox.mockImplementation(async (_account, _mailbox, fn) => fn(client as never));
+    vi.mocked(withClient).mockImplementation(async (_account, fn) => fn(client as never));
+  });
+
+  // Regression: one such email made the whole mailbox impossible to list, and
+  // silently hid the mailbox's other messages from search
+  it("don't stop the mailbox being listed or searched", async () => {
+    const listed = await listMessages({ mailbox: "INBOX" }, config);
+    expect(listed.data?.messages.map((m) => m.subject)).toEqual(["m3", "m2", "m1"]);
+    expect(listed.data?.messages[1].dateSent).toBe(internalDate.toISOString());
+
+    const found = await searchMessages({ mailbox: "INBOX", allTime: true }, config);
+    expect(found.data?.messages).toHaveLength(3);
+  });
+
+  it("reports a mailbox error as a result", async () => {
+    mockedWithMailbox.mockRejectedValueOnce(new Error("no such mailbox"));
+    expect(await listMessages({ mailbox: "X" }, config)).toMatchObject({ success: false });
+  });
+});
